@@ -1,5 +1,19 @@
 # 构建 Windows 图形导出工具
 
+## GitHub 自动发布
+
+1. 更新 `.codex-plugin/plugin.json` 的 `version`，提交并推送到 `main`。
+2. 为该提交创建并推送同版本的标签，例如：
+
+   ```powershell
+   git tag -a v0.4.1 -m "发布 v0.4.1"
+   git push origin v0.4.1
+   ```
+
+GitHub Actions 会运行回归测试，构建并启动验证 `BatchImageExport.exe`。通过后自动创建对应的 Release，附上 EXE 和 `SHA256SUMS.txt`。想先试打包时，在 Actions 手动运行「构建并发布 Windows 工具」即可；手动运行只生成构建产物。
+
+## 本地构建
+
 在 Windows 上，使用装有 Tkinter、Pillow 和 PyInstaller 的 Python 3.10 或更新版本，在项目根目录运行：
 
 ```powershell
