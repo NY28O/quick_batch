@@ -1,0 +1,13 @@
+/runs/
+/导出结果/
+/release-assets/
+/build/
+/dist/
+*.exe
+*.spec
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*

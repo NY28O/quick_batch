@@ -1,0 +1,20 @@
+{
+  "name": "quick-batch",
+  "interface": {
+    "displayName": "Quick Batch 正式版"
+  },
+  "plugins": [
+    {
+      "name": "batch-image",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

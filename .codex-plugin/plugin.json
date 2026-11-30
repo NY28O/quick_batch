@@ -1,0 +1,21 @@
+{
+  "name": "batch-image",
+  "version": "0.4.0",
+  "description": "确认已有生图请求清单、并发提交、断点续跑和导出结果。",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Batch Image",
+    "shortDescription": "批量生图、续跑与按范围汇总结果",
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "查看 Batch Image 帮助和使用示例。",
+      "先检查这份生图清单能生成多少张。",
+      "打开 Batch Image 图形导出工具。"
+    ]
+  },
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/batch-image-help/SKILL.md"
+    }
+  }
+}
