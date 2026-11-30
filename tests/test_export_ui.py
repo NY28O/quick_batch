@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,3 +51,27 @@ class ExportUiLocationTests(unittest.TestCase):
             self.assertEqual(self.export_ui.batch_runs_dir(), app / "runs")
             (app / "runs").mkdir()
             self.assertEqual(self.export_ui.batch_runs_dir(), app / "runs")
+
+
+@unittest.skipIf(tkinter is None, "Tkinter is not installed")
+class ExportUiSelectionTests(unittest.TestCase):
+    def test_review_groups_keep_same_named_outputs_separate_and_put_active_first(self):
+        from batch_image.export_ui import selection_groups, image_key
+
+        def image(batch, task_id, number):
+            return SimpleNamespace(batch=batch, task_id=task_id,
+                                   relative=f"images/{task_id}/{number}.png", sha256="sha")
+
+        old, active, empty = (Path("old"), Path("active"), Path("empty"))
+        first, second = image(old, "22-1", 1), image(old, "22-1", 2)
+        current = image(active, "22-1", 1)
+        other = image(empty, "23-1", 1)
+        batches = (SimpleNamespace(path=old, images=(first, second)),
+                   SimpleNamespace(path=empty, images=(other,)),
+                   SimpleNamespace(path=active, images=(current,)))
+        picked = {image_key(first), image_key(second), image_key(current)}
+        self.assertEqual([(b.path, items) for b, items in selection_groups(batches, picked, active)],
+                         [(active, (current,)), (old, (first, second))])
+        picked.remove(image_key(second))
+        self.assertEqual([(b.path, items) for b, items in selection_groups(batches, picked, active)],
+                         [(active, (current,)), (old, (first,))])
