@@ -1,6 +1,6 @@
 {
   "name": "batch-image",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "确认已有生图请求清单、并发提交、断点续跑和导出结果。",
   "skills": "./skills/",
   "interface": {
