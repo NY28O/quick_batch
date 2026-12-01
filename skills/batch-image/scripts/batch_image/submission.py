@@ -151,17 +151,17 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None):
         return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event)
 
 
-def _schedule(batch, plan, gateway, gateway_cap, stop_event, on_event):
+def _schedule(batch, plan, gateway, gateway_cap, stop_event, on_event, *, resume_concurrency=None):
     def emit(event):
         if on_event is not None:
             on_event({"run_id": batch.run_id, **event})
 
     status = runner.schedule(batch, plan, gateway.api_key, adaptive=True, stop_event=stop_event,
-                             on_event=emit, gateway_cap=gateway_cap)
+                             on_event=emit, gateway_cap=gateway_cap, resume_concurrency=resume_concurrency)
     return {**status, "run_id": batch.run_id}
 
 
-def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None):
+def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, resume_concurrency=None):
     batch_dir = _checked(Path(batch_dir))
     with batch_operation(batch_dir):
         batch = WorkbenchRun(batch_dir, run_id)
@@ -177,7 +177,7 @@ def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None):
             if any(row["state"] == "conflict" for row in _capability_rows(catalog, pending)):
                 raise ValueError("原运行模型已下线或原参数与当前网关能力冲突")
             cap = min(cap or MAX_CONCURRENCY, catalog.max_concurrency or MAX_CONCURRENCY)
-        return _schedule(batch, plan, gateway, cap, stop_event, on_event)
+        return _schedule(batch, plan, gateway, cap, stop_event, on_event, resume_concurrency=resume_concurrency)
 
 
 def run_status(batch_dir, run_id):

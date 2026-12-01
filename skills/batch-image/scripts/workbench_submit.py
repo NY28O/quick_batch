@@ -6,7 +6,7 @@ import time
 from queue import Empty, SimpleQueue
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
                                QTableWidgetItem, QWidget)
 
@@ -22,8 +22,9 @@ STATE = {"pending": "待发", "sending": "在途", "done": "成功", "failed": "
 FIELDS = {"operation": "模式", "size": "尺寸", "quality": "质量", "n": "输出数量",
           "output_format": "输出格式", "background": "透明背景", "transparent_format": "透明格式",
           "restriction": "组合限制"}
-REASONS = {"rate_limited": "触发网关限流", "rate_limit": "触发网关限流", "auth": "网关权限错误",
-           "rate_limit_exhausted": "多次限流，请人工核查", "service_errors": "多次服务异常，请人工核查",
+REASONS = {"rate_limited": "网关返回 429，原因未明", "rate_limit": "网关返回 429，短暂停发",
+           "rate_limit_reduced": "网关返回 429，触发降并发保护", "auth": "网关权限错误",
+           "rate_limit_exhausted": "反复收到 429，请人工核查", "service_errors": "多次服务异常，请人工核查",
            "interrupted": "上次运行中断", "manual": "人工暂停",
            "no_confirmed_response": "未收到可确认的响应", "unexpected_http_status": "网关返回异常状态",
            "request_rejected": "网关拒绝请求", "previous_process_interrupted": "上次执行时中断",
@@ -353,6 +354,27 @@ class SubmitController:
             self.status.setText("正在暂停，等待已发送请求收尾…")
             self.update_buttons()
 
+    def choose_resume_concurrency(self):
+        scheduler = (self.last or {}).get("scheduler", {})
+        current = scheduler.get("concurrency", 1)
+        cap = scheduler.get("limit", MAX_CONCURRENCY)
+        dialog = QMessageBox(self.page)
+        dialog.setWindowTitle("继续此运行")
+        dialog.setText(f"当前保护并发为 {current}，可在本轮上限 {cap} 内指定恢复并发。")
+        dialog.setInformativeText("限流冷却未结束时，会等冷却结束再继续。")
+        keep = dialog.addButton("沿用保护值", QMessageBox.ButtonRole.AcceptRole)
+        specify = dialog.addButton("指定恢复并发", QMessageBox.ButtonRole.ActionRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(keep)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() == keep:
+            return True, None
+        if dialog.clickedButton() == specify:
+            value, ok = QInputDialog.getInt(self.page, "指定恢复并发", "并发数（仍受网关上限约束）", cap, 1, cap)
+            return ok, value if ok else None
+        return False, None
+
     def resume_current(self):
         batch, run_id = self.batch.currentData()[0], self.run.currentData()
         try:
@@ -360,7 +382,11 @@ class SubmitController:
         except ValueError as exc:
             self.status.setText(str(exc))
             return
-        self.busy_job(lambda stop: resume_run(batch, run_id, gateway, stop_event=stop, on_event=self.events.put),
+        confirmed, concurrency = self.choose_resume_concurrency()
+        if not confirmed:
+            return
+        self.busy_job(lambda stop: resume_run(batch, run_id, gateway, stop_event=stop, on_event=self.events.put,
+                                             resume_concurrency=concurrency),
                       self.run_finished, pausable=True)
 
     def run_finished(self, result):
@@ -373,6 +399,8 @@ class SubmitController:
             return
         self.tasks.setItem(row, 3, QTableWidgetItem(STATE.get(item.get("state"), "")))
         reason = REASONS.get(item.get("reason"))
+        if item.get("reason") == "rate_limited" and item.get("rate_limit_explicit"):
+            reason = "网关明确报告限流（429）"
         elapsed = item.get("elapsed_seconds")
         label = " · ".join(value for value in (reason, f"{elapsed:.1f} 秒" if isinstance(elapsed, (int, float)) else None) if value)
         self.tasks.setItem(row, 4, QTableWidgetItem(label))

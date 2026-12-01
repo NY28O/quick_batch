@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -26,6 +27,42 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, '请安装桌面依赖')
 class SubmitPageTests(unittest.TestCase):
+    def test_resume_dialog_preserves_or_selects_concurrency(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        from workbench_ui import WorkbenchWindow
+        from workbench_submit import build_submit
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            window = WorkbenchWindow(Path(directory), page_factories={'submit': build_submit})
+            try:
+                window.set_page('submit')
+                panel = window.pages['submit'].submit
+                panel.last = {'scheduler': {'concurrency': 1, 'limit': 24}}
+
+                def choose(text):
+                    def click():
+                        dialog = app.activeModalWidget()
+                        if isinstance(dialog, QMessageBox):
+                            button = next((button for button in dialog.buttons() if button.text() == text), None)
+                            if button is not None:
+                                button.click()
+                            else:
+                                dialog.reject()
+
+                    QTimer.singleShot(0, click)
+                    return panel.choose_resume_concurrency()
+
+                self.assertEqual(choose('沿用保护值'), (True, None))
+                with patch.object(QInputDialog, 'getInt', return_value=(24, True)) as enter_number:
+                    self.assertEqual(choose('指定恢复并发'), (True, 24))
+                    self.assertEqual(enter_number.call_args.args[-3:], (24, 1, 24))
+                with patch.object(QInputDialog, 'getInt', return_value=(24, False)):
+                    self.assertEqual(choose('指定恢复并发'), (False, None))
+            finally:
+                window.close()
+
     def test_deselection_survives_navigation_refresh_and_batch_switch(self):
         from PySide6.QtCore import Qt
         from workbench_ui import WorkbenchWindow

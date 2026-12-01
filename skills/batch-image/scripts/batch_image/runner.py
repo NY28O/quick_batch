@@ -7,6 +7,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
+import json
 import math
 import os
 from pathlib import Path
@@ -22,6 +23,11 @@ from .manifest import MAX_CONCURRENCY, canonical, read_json, read_source, sha, v
 
 VALID_STATES = {"pending", "sending", "done", "failed", "uncertain", "blocked"}
 SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+EXPLICIT_RATE_LIMIT_CODES = {
+    "rate_limit_exceeded", "rate_limited", "too_many_requests", "request_rate_limit_exceeded",
+    "concurrency_limit_exceeded", "concurrent_requests_limit_exceeded", "requests_per_minute_exceeded",
+}
+RATE_LIMIT_WINDOW = 60
 _gateway_guard = Lock()
 _active_gateways = set()
 
@@ -167,12 +173,28 @@ def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None):
     return outcome
 
 
+def _explicit_rate_limit(body):
+    if len(body) > 64 * 1024:
+        return False
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    error = payload.get("error", payload) if isinstance(payload, dict) else None
+    return isinstance(error, dict) and any(
+        isinstance(value, str) and value.lower() in EXPLICIT_RATE_LIMIT_CODES
+        for value in (error.get("code"), error.get("type"))
+    )
+
+
 def process_response(batch, task, response, api_key):
     result = {"http_status": response.status}
     request_id = response.request_id
     if request_id and SAFE_REQUEST_ID.fullmatch(request_id) and api_key not in request_id:
         result["provider_request_id"] = request_id
     if response.status == 429:
+        if _explicit_rate_limit(response.body):
+            result["rate_limit_explicit"] = True
         return "uncertain", {**result, "reason": "rate_limited"}, ("rate_limit", response.retry_after)
     if not 200 <= response.status < 300:
         halt = ("auth", None) if response.status in (401, 403) else None
@@ -224,15 +246,16 @@ def retry_wait(value, fallback=15):
 
 
 class AdaptiveSchedulerPolicy:
-    def __init__(self, *, executor_limit, gateway_limit=None, user_limit=None, start=2):
+    def __init__(self, *, executor_limit, gateway_limit=None, user_limit=None, start=None):
         limits = [bound for bound in (executor_limit, gateway_limit, user_limit) if bound is not None]
         if any(type(bound) is not int or bound < 1 for bound in limits):
             raise ValueError("并发上限必须为正整数")
         self.limit = min(limits)
-        self.current = min(start, self.limit)
+        self.current = self.limit if start is None else min(start, self.limit)
         self.success_streak = 0
         self.service_streak = 0
         self.rate_limit_recoveries = 0
+        self.last_rate_limit_at = 0
         self.state = "ready"
         self.reason = None
         self.not_before = 0
@@ -264,23 +287,30 @@ class AdaptiveSchedulerPolicy:
             return True
         return False
 
-    def rate_limited(self, retry_after):
-        self.current = max(1, self.current // 2)
+    def rate_limited(self, retry_after, *, explicit=False, can_escalate=True):
+        now = time.time()
+        repeated = self.last_rate_limit_at > 0 and 0 <= now - self.last_rate_limit_at <= RATE_LIMIT_WINDOW
+        if not repeated:
+            self.rate_limit_recoveries = 0
+        self.last_rate_limit_at = now
         self.uncertain()
-        seconds = self.cooldown_seconds(retry_after)
-        self.not_before = time.time() + seconds
-        if self.rate_limit_recoveries >= 3:
-            self.state, self.reason = "paused", "rate_limit_exhausted"
-        else:
+        escalated = can_escalate and (explicit or repeated)
+        if escalated:
+            if self.rate_limit_recoveries >= 3:
+                self.state, self.reason = "paused", "rate_limit_exhausted"
+            else:
+                self.rate_limit_recoveries += 1
+                self.current = max(1, self.current // 2)
+                self.state, self.reason = "cooldown", "rate_limit_reduced"
+        elif self.reason not in ("rate_limit_reduced", "rate_limit_exhausted"):
             self.state, self.reason = "cooldown", "rate_limit"
-        return {"stop_dispatch": True, "cooldown_seconds": seconds}
-
-    def cooldown_seconds(self, retry_after):
-        return retry_wait(retry_after, (15, 30, 60)[min(self.rate_limit_recoveries, 2)])
+        fallback = 15 if self.reason in ("rate_limit_reduced", "rate_limit_exhausted") else 8
+        seconds = retry_wait(retry_after, fallback)
+        self.not_before = max(self.not_before, now + seconds)
+        return {"stop_dispatch": True, "cooldown_seconds": seconds, "escalated": escalated}
 
     def clear_pause(self):
         if self.state == "cooldown":
-            self.rate_limit_recoveries += 1
             self.state, self.reason, self.not_before = "running", None, 0
 
     def pause_manual(self):
@@ -300,7 +330,7 @@ class AdaptiveSchedulerPolicy:
         return {"state": self.state, "reason": self.reason, "concurrency": self.current,
                 "limit": self.limit, "success_streak": self.success_streak,
                 "service_streak": self.service_streak, "not_before": self.not_before,
-                "rate_limit_recoveries": self.rate_limit_recoveries}
+                "rate_limit_recoveries": self.rate_limit_recoveries, "last_rate_limit_at": self.last_rate_limit_at}
 
 
 def _load_adaptive_policy(batch, plan, gateway_cap):
@@ -313,9 +343,12 @@ def _load_adaptive_policy(batch, plan, gateway_cap):
     if not isinstance(record, dict) or not valid_int(record.get("concurrency"), 1, MAX_CONCURRENCY):
         raise ValueError("批次调度记录无效")
     deadline = record.get("not_before")
+    last_limit = record.get("last_rate_limit_at", 0)
     if (type(deadline) not in (int, float) or not 0 <= deadline < 10 ** 14
+            or type(last_limit) not in (int, float) or not 0 <= last_limit < 10 ** 14
             or record.get("state") not in ("ready", "running", "pausing", "paused", "cooldown", "finished")
-            or record.get("reason") not in (None, "manual", "rate_limit", "rate_limit_exhausted", "service_errors", "auth")
+            or record.get("reason") not in (None, "manual", "rate_limit", "rate_limit_reduced",
+                                            "rate_limit_exhausted", "service_errors", "auth")
             or not valid_int(record.get("rate_limit_recoveries"), 0, 3)
             or not valid_int(record.get("success_streak"), 0, 7)
             or not valid_int(record.get("service_streak"), 0, 3)):
@@ -324,7 +357,8 @@ def _load_adaptive_policy(batch, plan, gateway_cap):
     policy.not_before = deadline
     policy.state, policy.reason = record["state"], record["reason"]
     policy.success_streak, policy.service_streak = record["success_streak"], record["service_streak"]
-    policy.rate_limit_recoveries = record["rate_limit_recoveries"]
+    policy.last_rate_limit_at = last_limit
+    policy.rate_limit_recoveries = record["rate_limit_recoveries"] if last_limit else 0
     return policy
 
 
@@ -430,7 +464,8 @@ def _fixed_schedule(batch, plan, api_key):
     return batch.status(plan)
 
 
-def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, gateway_cap=None):
+def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, gateway_cap=None,
+                       resume_concurrency=None):
     stop_event = stop_event or Event()
     endpoint = provider.validate_endpoint(plan["endpoint"])
     parts = urlsplit(endpoint)
@@ -452,7 +487,7 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
         counts = Counter(row["state"] for row in rows.values())
         active, samples = {}, []
         halted = Event()
-        limited_in_round = False
+        escalated_in_round = False
         used_cap = policy.current
 
         def can_send():
@@ -479,6 +514,11 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                 on_event(event)
 
         if not stop_event.is_set() and pending:
+            if resume_concurrency is not None:
+                target = min(resume_concurrency, policy.limit)
+                if target != policy.current:
+                    policy.current = target
+                    policy.uncertain()
             policy.resume_manual()
             if policy.state != "cooldown":
                 policy.state, policy.reason = "running", None
@@ -505,7 +545,7 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                         if stop_event.is_set():
                             continue
                         policy.clear_pause()
-                        limited_in_round = False
+                        escalated_in_round = False
                         halted.clear()
                         publish("resumed", persist=True)
                 while pending and not policy.paused and len(active) < policy.current and can_send():
@@ -533,18 +573,16 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     if state == "pending":
                         pending.appendleft(task)
                     elif halt and halt[0] == "rate_limit":
-                        if limited_in_round:
-                            policy.not_before = max(policy.not_before, time.time() + policy.cooldown_seconds(halt[1]))
-                        else:
-                            manual = policy.reason == "manual" or stop_event.is_set()
-                            auth = policy.reason == "auth"
-                            policy.rate_limited(halt[1])
-                            limited_in_round = True
-                            if manual:
-                                policy.pause_manual()
-                            elif auth:
-                                policy.state, policy.reason = "paused", "auth"
-                            kind = "rate_limited"
+                        manual = policy.reason == "manual" or stop_event.is_set()
+                        auth = policy.reason == "auth"
+                        decision = policy.rate_limited(halt[1], explicit=details.get("rate_limit_explicit", False),
+                                                       can_escalate=not escalated_in_round)
+                        escalated_in_round |= decision["escalated"]
+                        if manual:
+                            policy.pause_manual()
+                        elif auth:
+                            policy.state, policy.reason = "paused", "auth"
+                        kind = "rate_limited"
                     elif halt and halt[0] == "auth":
                         policy.uncertain()
                         if policy.reason != "manual":
@@ -575,9 +613,12 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
             _active_gateways.discard(key)
 
 
-def schedule(batch, plan, api_key, *, adaptive=False, stop_event=None, on_event=None, gateway_cap=None):
+def schedule(batch, plan, api_key, *, adaptive=False, stop_event=None, on_event=None, gateway_cap=None,
+             resume_concurrency=None):
+    if resume_concurrency is not None and (not adaptive or not valid_int(resume_concurrency, 1, MAX_CONCURRENCY)):
+        raise ValueError(f"恢复并发须为 1–{MAX_CONCURRENCY}")
     if not adaptive:
         return _fixed_schedule(batch, plan, api_key)
     with batch_lock(batch.folder):
         return _adaptive_schedule(batch, plan, api_key, stop_event=stop_event,
-                                  on_event=on_event, gateway_cap=gateway_cap)
+                                  on_event=on_event, gateway_cap=gateway_cap, resume_concurrency=resume_concurrency)
