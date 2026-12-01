@@ -10,7 +10,7 @@ from PySide6.QtCore import QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSpinBox, QTableWidget,
+                               QPushButton, QSpinBox, QTableWidget, QVBoxLayout,
                                QTableWidgetItem, QWidget)
 
 from batch_image.capabilities import (PARAMETER_FIELDS, Gateway, is_local_codex_gateway, load_codex_gateway_config,
@@ -27,6 +27,13 @@ FIELDS = {"operation": "模式", "size": "尺寸", "quality": "质量", "n": "�
           "output_format": "输出格式", "background": "透明背景", "transparent_format": "透明格式",
           "restriction": "组合限制"}
 PARAMETER_LABELS = {"size": "输出尺寸", "quality": "输出质量", "output_format": "输出格式", "n": "每图输出数"}
+PANEL_FIELDS = ("resolution", "ratio", "quality", "n", "background", "output_format")
+PANEL_LABELS = {"resolution": "清晰度", "ratio": "比例", "quality": "画质", "n": "每图张数",
+                 "background": "背景", "output_format": "格式"}
+PANEL_VALUES = {"resolution": ("1K", "2K"), "ratio": ("1:1", "16:9"),
+                "quality": ("low", "medium", "high"), "n": (1, 2, 3, 4),
+                "background": ("default", "opaque", "transparent"),
+                "output_format": ("png", "jpeg", "webp")}
 _INHERIT = ("inherit",)
 REASONS = {"rate_limited": "网关返回 429，原因未明", "rate_limit": "网关返回 429，短暂停发",
            "rate_limit_reduced": "网关返回 429，触发降并发保护", "auth": "网关权限错误",
@@ -37,6 +44,63 @@ REASONS = {"rate_limited": "网关返回 429，原因未明", "rate_limit": "网
            "output_count_or_format_mismatch": "回图的数量或格式不符",
            "unsupported_image_response": "无法读取回图", "output_io_error": "回图写入失败",
            "input_unavailable_or_changed": "输入不可用或已变化"}
+
+
+class ParameterPanel(QWidget):
+    """六组统一参数选择面板；旧 ComboBox 仍保留作为兼容数据入口。"""
+
+    def __init__(self, controller):
+        super().__init__()
+        self.controller = controller
+        self.buttons = {}
+        self.notes = {}
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for index, field in enumerate(PANEL_FIELDS):
+            group = QGroupBox(PANEL_LABELS[field])
+            group_layout = QVBoxLayout(group)
+            choices = QWidget()
+            choices_layout = QHBoxLayout(choices)
+            choices_layout.setContentsMargins(0, 0, 0, 0)
+            for value in PANEL_VALUES[field]:
+                button = QPushButton(str(value))
+                button.setCheckable(True)
+                button.clicked.connect(lambda checked, f=field, v=value: self._select(f, v, checked))
+                self.buttons[(field, value)] = button
+                choices_layout.addWidget(button)
+            note = QLabel("")
+            note.setWordWrap(True)
+            note.setTextFormat(Qt.TextFormat.PlainText)
+            self.notes[field] = note
+            group_layout.addWidget(choices)
+            group_layout.addWidget(note)
+            layout.addWidget(group, index // 2, index % 2)
+        layout.setColumnStretch(0, 1)
+        layout.setColumnStretch(1, 1)
+
+    def _select(self, field, value, checked):
+        if not checked:
+            return
+        for (other_field, other_value), button in self.buttons.items():
+            if other_field == field and other_value != value:
+                button.setChecked(False)
+        self.controller.select_panel_value(field, value)
+
+    def refresh(self, model, catalog):
+        alias = isinstance(model, str) and model.lower() == "gpt-image-2.6-flare-tokenhub"
+        unknown = catalog is None or model not in getattr(catalog, "models", {})
+        for field in PANEL_FIELDS:
+            for value in PANEL_VALUES[field]:
+                button = self.buttons[(field, value)]
+                disabled = field == "background" and value == "transparent" and alias
+                button.setEnabled(not disabled)
+                button.setToolTip("当前路由不接受透明背景参数" if disabled else "")
+            if field == "background" and alias:
+                self.notes[field].setText("当前路由不接受透明背景参数")
+            elif unknown:
+                self.notes[field].setText("官方支持 · 当前网关未验证")
+            else:
+                self.notes[field].setText("")
 
 
 class SubmitController:
@@ -60,6 +124,7 @@ class SubmitController:
         self.key.setPlaceholderText("留空使用 BATCH_IMAGE_API_KEY")
         self.model = QComboBox()
         self.background = QCheckBox("请求透明背景")
+        self.background_mode = "default"
         self.parameters = {key: QComboBox() for key in PARAMETER_FIELDS}
         self.capability_note = QLabel("请先刷新并选择模型。")
         self.capability_note.setTextFormat(Qt.TextFormat.PlainText)
@@ -68,6 +133,12 @@ class SubmitController:
         self._supports_edit = True
         self._values = {key: None for key in PARAMETER_FIELDS}
         self._mixed_legacy = set()
+        self.parameter_panel = ParameterPanel(self)
+        self.model_list_state = QLabel("模型列表未更新")
+        self.local_check_state = QLabel("本地参数检查：未检查")
+        self.pilot_state = QLabel("当前设置试跑：未试跑")
+        for label in (self.model_list_state, self.local_check_state, self.pilot_state):
+            label.setTextFormat(Qt.TextFormat.PlainText)
         self.limit = QSpinBox()
         self.limit.setRange(1, MAX_CONCURRENCY)
         self.limit.setValue(MAX_CONCURRENCY)
@@ -140,6 +211,12 @@ class SubmitController:
             history_actions.addWidget(button)
         page.content.addWidget(controls)
         page.content.addWidget(parameters)
+        page.content.addWidget(self.parameter_panel)
+        states = QHBoxLayout()
+        states.addWidget(self.model_list_state)
+        states.addWidget(self.local_check_state)
+        states.addWidget(self.pilot_state)
+        page.content.addLayout(states)
         page.content.addLayout(actions)
         page.content.addLayout(history_actions)
         page.content.addWidget(self.tasks, 1)
@@ -264,7 +341,7 @@ class SubmitController:
             widget.setEnabled(enabled)
         has_model = self.catalog is not None and self.model.currentIndex() >= 0
         self.background.setEnabled(enabled and has_model and (not self._background_unavailable
-                                                               or self.background.isChecked()))
+                                                               or self.background_mode != "default"))
         for combo in self.parameters.values():
             combo.setEnabled(enabled and has_model and combo.count() > 1)
         if self._table_locked != self.busy:
@@ -311,6 +388,8 @@ class SubmitController:
     def invalidate_check(self):
         self.details.clear()
         self.details.setVisible(False)
+        self.local_check_state.setText("本地参数检查：未检查")
+        self.pilot_state.setText("当前设置试跑：未试跑")
         self.update_buttons()
 
     def forget_catalog(self):
@@ -322,20 +401,50 @@ class SubmitController:
         self._values[field] = self.parameters[field].currentData()
         self.refresh_parameters()
 
+    def select_panel_value(self, field, value):
+        if field == "background":
+            self.background_mode = value
+            self.background.blockSignals(True)
+            self.background.setChecked(value == "transparent")
+            self.background.blockSignals(False)
+            self.refresh_parameters()
+            return
+        if field == "resolution":
+            ratio = "16:9" if self.parameter_panel.buttons[("ratio", "16:9")].isChecked() else "1:1"
+            size = {("1K", "1:1"): "1024x1024", ("1K", "16:9"): "1024x576",
+                    ("2K", "1:1"): "2048x2048", ("2K", "16:9"): "2048x1152"}.get((value, ratio))
+            if size is not None and "size" in self.parameters:
+                index = self.parameters["size"].findData(size)
+                if index >= 0:
+                    self.parameters["size"].setCurrentIndex(index)
+            return
+        if field == "ratio":
+            resolution = "2K" if self.parameter_panel.buttons[("resolution", "2K")].isChecked() else "1K"
+            self.select_panel_value("resolution", resolution)
+            return
+        combo = self.parameters.get({"quality": "quality", "n": "n", "output_format": "output_format"}.get(field))
+        if combo is not None:
+            index = combo.findData(value)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+
     def run_params(self):
         return {key: value for key, value in self._values.items() if value != _INHERIT}
 
     def refresh_parameters(self, *_):
         model = self.model.currentText()
         catalog = self.catalog
+        effective_background = self.background_mode if self.background_mode != "default" else (
+            "transparent" if self.background.isChecked() else "default")
         self._supports_edit = True
         has_model = catalog is not None and model in catalog.models
         chosen = {key: value for key, value in self.run_params().items() if value is not None}
-        if self.background.isChecked():
-            chosen["background"] = "transparent"
+        if effective_background != "default":
+            chosen["background"] = effective_background
         options = parameter_options(catalog, model, chosen) if has_model else dict.fromkeys(
             (*PARAMETER_FIELDS, "background"))
         self._background_unavailable = options["background"] == []
+        self.parameter_panel.refresh(model, catalog)
         self.background.setText("请求透明背景（模型不支持）" if self._background_unavailable else "请求透明背景")
         unknown, conflicts = [], []
         for key, combo in self.parameters.items():
@@ -373,13 +482,13 @@ class SubmitController:
             notes = []
             if not self._supports_edit:
                 notes.append("该模型不支持原图编辑，请改选模型。")
-            if self._background_unavailable and self.background.isChecked():
+            if self._background_unavailable and self.background_mode != "default":
                 conflicts.append("透明背景")
             if conflicts:
                 notes.append("请重新选择：" + "、".join(conflicts) + "。")
             if unknown:
                 notes.append("能力未验证：" + "、".join(unknown) + "。可先试跑一项。")
-            if self.background.isChecked() and not self._background_unavailable:
+            if self.background_mode != "default" and not self._background_unavailable:
                 notes.append("透明效果以回图检测为准。")
             text = " ".join(notes) or "下拉选项根据当前模型的能力声明显示。"
         self.capability_note.setText(text)
@@ -443,6 +552,7 @@ class SubmitController:
                 self.model.setCurrentText(last_model)
             self.model.blockSignals(previous)
             self.refresh_parameters()
+            self.model_list_state.setText("模型列表已更新")
             if catalog.source == "codex_plus_plus":
                 message = (f"已从 Codex++ 读取 {len(catalog.models)} 个生图模型。实际出图使用的模型可在 Codex++ 请求日志核对。"
                            if catalog.models else "Codex++ 当前供应商池没有可选生图模型，请核对「Agent 接入」的配置。")
@@ -453,7 +563,8 @@ class SubmitController:
         self.busy_job(lambda stop: gateway.discover(), update)
 
     def settings(self):
-        return self.model.currentText(), ("transparent" if self.background.isChecked() else "default")
+        return self.model.currentText(), (self.background_mode if self.background_mode != "default" else
+                                          ("transparent" if self.background.isChecked() else "default"))
 
     def selected_ids(self):
         return [task_id for task_id, row in self.rows.items()
@@ -608,14 +719,23 @@ class SubmitController:
         model, background = self.settings()
         try:
             preview = preview_run(selected[0], self.selected_ids(), self.gateway.endpoint,
-                                  self.catalog, model, background, self.limit.value(), run_params=self.run_params())
+                                  self.catalog, model, background, self.limit.value(), run_params=self.run_params(),
+                                  require_pilot=True)
         except (OSError, ValueError, TypeError) as exc:
             self.status.setText(str(exc))
             return
         self.details.setPlainText(self.check_lines(preview))
         self.details.setVisible(True)
+        self.local_check_state.setText("本地参数检查：通过" if not preview["conflicts"] else "本地参数检查：有冲突")
+        if preview.get("probe_required_ids"):
+            self.pilot_state.setText("当前设置试跑：待试跑 " + "、".join(preview["probe_required_ids"]))
+        else:
+            self.pilot_state.setText("当前设置试跑：已记录" if preview.get("probed_ids") else "当前设置试跑：未试跑")
         if preview["conflicts"]:
             self.status.setText("当前设置存在参数冲突。请检查下方明细。")
+            return
+        if sending and preview.get("probe_required_ids"):
+            self.status.setText("当前设置未经试跑，请先试跑所选行后再批量发送。")
             return
         unknown = "\n部分能力网关未声明，详情见检查结果。" if preview["unknown"] else ""
         probe = ("\n已试跑任务会再次发送：" + '、'.join(preview["probed_ids"])) if preview["probed_ids"] else ""
@@ -728,6 +848,9 @@ class SubmitController:
             return
         self.tasks.setItem(row, 3, QTableWidgetItem(STATE.get(item.get("state"), "")))
         reason = REASONS.get(item.get("reason"))
+        if item.get("reason") == "parameter_rejected" or (
+                item.get("http_status") == 400 and item.get("error_code") == "tokenhub_image_background_unsupported"):
+            reason = "当前路由不接受透明背景参数 · 改用网关默认 · 更换模型"
         if item.get("reason") == "rate_limited" and item.get("rate_limit_explicit"):
             reason = "网关明确报告限流（429）"
         elapsed = item.get("elapsed_seconds")
@@ -774,3 +897,4 @@ class SubmitController:
 
 def build_submit(window, page):
     page.submit = SubmitController(window, page)
+

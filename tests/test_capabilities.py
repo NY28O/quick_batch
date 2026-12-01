@@ -14,6 +14,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/batch-image/scripts'))
 
 from batch_image.capabilities import (Gateway, check_parameters, load_codex_gateway_config, load_probe, save_probe)
+from batch_image.provider import Response
 
 
 class CapabilityTests(unittest.TestCase):
@@ -240,6 +241,24 @@ class CapabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '模型列表'):
             self.gateway.discover()
         self.assertEqual(self.calls, [('/v1/models', 'Bearer test-key')])
+
+    def test_probe_is_invalidated_when_route_changes_and_records_actual_model(self):
+        gateway = Gateway(self.gateway.endpoint, 'test-key', route_alias='route-a',
+                          route_config_identity='config-a')
+        task = {'id': 'route-test', 'operation': 'generate', 'files': [],
+                'params': {'model': 'only-name', 'prompt': 'test', 'n': 1}}
+        response = Response(200, b'{"model":"upstream-model","data":[]}', None, None)
+        with patch('batch_image.provider.send', return_value=response):
+            record = gateway.probe(task)
+        self.assertEqual(record['actual_model'], 'upstream-model')
+        self.assertEqual(record['route_alias'], 'route-a')
+        self.assertEqual(record['route_config_identity'], 'config-a')
+        batch = Path(self.cwd.name)
+        save_probe(batch, record)
+        self.assertEqual(load_probe(batch, gateway.endpoint, task,
+                                    route_alias='route-a', route_config_identity='config-a'), record)
+        self.assertIsNone(load_probe(batch, gateway.endpoint, task,
+                                     route_alias='route-b', route_config_identity='config-a'))
 
 
 if __name__ == '__main__':

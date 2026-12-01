@@ -13,7 +13,8 @@ from .workbench import (_checked, _run_path, _selected, _verify, batch_operation
                         create_run_snapshot, load_candidate_snapshot, load_run_snapshot, record_artifact)
 
 
-_BACKGROUNDS = {"default", "transparent"}
+_BACKGROUNDS = {"default", "opaque", "transparent"}
+_RUN_PARAMETER_FIELDS = (*PARAMETER_FIELDS, "background")
 
 
 def _run_parameters(value):
@@ -29,14 +30,19 @@ def _run_parameters(value):
 
 def _task(candidate, item, model, background, run_params=None):
     params = dict(item["params"])
+    # 新运行显式传入 run_params（包括空字典）时，从网关默认开始。
+    # 只有历史/续跑调用传入 None，才保留候选快照中的旧参数。
+    if run_params is not None:
+        for key in _RUN_PARAMETER_FIELDS:
+            params.pop(key, None)
     for key, value in (run_params or {}).items():
         if value is None:
             params.pop(key, None)
         else:
             params[key] = value
     params.update(model=model, prompt=item["prompt"])
-    if background == "transparent":
-        params["background"] = "transparent"
+    if background in {"opaque", "transparent"}:
+        params["background"] = background
     return {"id": item["id"], "operation": "edit", "params": params,
             "files": [{"field": "image[]", "path": str(Path(candidate["source_dir"]) / item["path"]),
                        "sha256": item["sha256"]}]}
@@ -54,7 +60,13 @@ def _capability_rows(catalog, tasks):
             check_parameters(catalog, task["params"]["model"], task["operation"], task["params"])]
 
 
-def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit, *, run_params=None):
+def _probe_confirmed(record):
+    return (isinstance(record, dict) and valid_int(record.get("http_status"), 200, 299)
+            and record.get("outcome") in {"transparent", "mixed", "opaque"})
+
+
+def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit, *, run_params=None,
+                require_pilot=False, route_alias=None, route_config_identity=None):
     endpoint = validate_endpoint(endpoint)
     _choices(model, background, user_limit)
     batch_dir = _checked(Path(batch_dir))
@@ -70,6 +82,23 @@ def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit
     for task in tasks:
         values = {"n": 1, **{key: value for key, value in task["params"].items() if key in PARAMETER_FIELDS}}
         effective.setdefault(canonical(values), values)
+    explicit = {key for key, value in (run_params or {}).items() if value not in (None, "default")}
+    if background != "default":
+        explicit.add("background")
+    route_alias = route_alias if route_alias is not None else getattr(catalog, "route_alias", None)
+    route_config_identity = (route_config_identity if route_config_identity is not None
+                             else getattr(catalog, "route_config_identity", None))
+    probe_by_id = {task["id"]: load_probe(batch_dir, endpoint, task,
+                                           route_alias=route_alias,
+                                           route_config_identity=route_config_identity)
+                   for task in tasks}
+    probe_required_ids = []
+    if require_pilot and explicit:
+        uncertain_ids = {row["id"] for row in rows
+                         if row["state"] == "unknown" and row.get("field") in explicit}
+        probe_required_ids = [task["id"] for task in tasks
+                              if task["id"] in uncertain_ids
+                              and not _probe_confirmed(probe_by_id.get(task["id"]))]
     return {"batch_dir": str(batch_dir), "candidate_sha256": sha(canonical(candidate)),
             "selected_ids": list(ids), "endpoint": endpoint, "model": model, "background": background,
             "run_params": run_params, "effective_parameters": list(effective.values()),
@@ -77,7 +106,11 @@ def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit
             "initial_concurrency": min(2, limit), "task_count": len(tasks), "expected_images": sum(counts),
             "checks": rows, "conflicts": [row for row in rows if row["state"] == "conflict"],
             "unknown": [row for row in rows if row["state"] == "unknown"],
-            "probed_ids": [task["id"] for task in tasks if load_probe(batch_dir, endpoint, task) is not None]}
+            "probed_ids": [task["id"] for task in tasks if _probe_confirmed(probe_by_id.get(task["id"]))],
+            "probe_required_ids": probe_required_ids,
+            "pilot_passed": not probe_required_ids,
+            "route_alias": route_alias,
+            "route_config_identity": route_config_identity}
 
 
 def probe_task(batch_dir, task_id, gateway, catalog, model, background, *, run_params=None):
@@ -152,6 +185,8 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, 
         raise ValueError("批次或网关与已确认的设置不同")
     if preview["conflicts"]:
         raise ValueError("存在网关参数冲突，不能提交")
+    if preview.get("probe_required_ids"):
+        raise ValueError("当前设置尚未完成单图试跑，请先试跑后再提交")
     with batch_operation(batch_dir):
         candidate = load_candidate_snapshot(batch_dir)
         if sha(canonical(candidate)) != preview["candidate_sha256"]:

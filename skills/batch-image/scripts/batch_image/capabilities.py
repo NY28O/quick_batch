@@ -24,6 +24,8 @@ class Catalog:
     models: dict[str, dict]
     max_concurrency: int | None = None
     source: str = "gateway"
+    route_alias: str | None = None
+    route_config_identity: str | None = None
 
 
 def _json(body: bytes):
@@ -146,12 +148,15 @@ def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, di
 
 
 class Gateway:
-    def __init__(self, endpoint: str, api_key: str, *, timeout: float = 30):
+    def __init__(self, endpoint: str, api_key: str, *, timeout: float = 30,
+                 route_alias: str | None = None, route_config_identity: str | None = None):
         self.endpoint = provider.validate_endpoint(endpoint)
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("网关密钥不能为空")
         self.api_key = api_key
         self.timeout = timeout
+        self.route_alias = route_alias
+        self.route_config_identity = route_config_identity
 
     def discover(self) -> Catalog:
         request = Request(self.endpoint + "/models", headers={"Authorization": f"Bearer {self.api_key}",
@@ -175,10 +180,21 @@ class Gateway:
         limit = payload.get("max_concurrency") if isinstance(payload, dict) else None
         if type(limit) is not int or limit < 1:
             limit = None
+        route_alias = payload.get("route_alias", payload.get("routeAlias")) if isinstance(payload, dict) else None
+        config_identity = (payload.get("route_config_identity", payload.get("routeConfigIdentity"))
+                           if isinstance(payload, dict) else None)
+        if not isinstance(route_alias, str) or not route_alias.strip():
+            route_alias = self.route_alias
+        if not isinstance(config_identity, str) or not config_identity.strip():
+            config_identity = self.route_config_identity
+        self.route_alias = route_alias
+        self.route_config_identity = config_identity
         if is_codex:
             return Catalog(models=_codex_image_rows(self.api_key, models), max_concurrency=limit,
-                           source="codex_plus_plus")
-        return Catalog(models=models, max_concurrency=limit)
+                           source="codex_plus_plus", route_alias=route_alias,
+                           route_config_identity=config_identity)
+        return Catalog(models=models, max_concurrency=limit, route_alias=route_alias,
+                       route_config_identity=config_identity)
 
     def probe(self, task: dict) -> dict:
         if not isinstance(task, dict) or task.get("operation") not in ("generate", "edit"):
@@ -189,7 +205,8 @@ class Gateway:
         from .runner import make_request
 
         prepared = make_request(task)
-        result = {**_probe_key(self.endpoint, task), "outcome": "unknown"}
+        result = {**_probe_key(self.endpoint, task, route_alias=self.route_alias,
+                               route_config_identity=self.route_config_identity), "outcome": "unknown"}
         try:
             response = provider.send(self.endpoint, self.api_key, prepared, 180)
         except (OSError, ValueError):
@@ -199,6 +216,9 @@ class Gateway:
         if not 200 <= response.status < 300:
             result["reason"] = "request_rejected"
             return result
+        actual_model = _response_model(response.body)
+        if actual_model is not None:
+            result["actual_model"] = actual_model
         try:
             received, invalid = provider.decode_results(response.body)
             if not invalid and len(received) == params.get("n", 1):
@@ -360,36 +380,88 @@ def parameter_options(catalog: Catalog, model: str, params: dict | None = None) 
     return result
 
 
-def _probe_key(endpoint, task):
+def _probe_key(endpoint, task, *, route_alias=None, route_config_identity=None):
+    params = task.get("params", {})
+    return {"endpoint": endpoint, "route_alias": route_alias,
+            "route_config_identity": route_config_identity, "model": params.get("model"),
+            "operation": task.get("operation"),
+            "task_id": task.get("id"), "input_sha256": [item.get("sha256") for item in task.get("files", [])],
+            "params_sha256": hashlib.sha256(canonical(params)).hexdigest()}
+
+
+def _legacy_probe_key(endpoint, task):
     params = task.get("params", {})
     return {"endpoint": endpoint, "model": params.get("model"), "operation": task.get("operation"),
             "task_id": task.get("id"), "input_sha256": [item.get("sha256") for item in task.get("files", [])],
             "params_sha256": hashlib.sha256(canonical(params)).hexdigest()}
 
 
+def _response_model(body):
+    if len(body) > 64 * 1024:
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("model", "actual_model", "response_model"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    items = payload.get("data")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            for key in ("model", "actual_model", "response_model"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value
+    return None
+
+
 def save_probe(batch_dir: Path, record: dict) -> None:
     from .workbench import _write
 
-    key = {name: record[name] for name in _PROBE_FIELDS}
+    if not isinstance(record, dict):
+        raise ValueError("试跑记录格式无效")
+    # 兼容旧版记录：旧键没有路由身份，读取时仍可按旧哈希找到；新记录
+    # 始终把路由字段落盘，避免同一端点切换路由后复用旧结论。
+    key = {name: record.get(name) for name in _PROBE_FIELDS}
     _write(_probe_path(batch_dir, key), record, once=False)
 
 
-_PROBE_FIELDS = ("endpoint", "model", "operation", "task_id", "input_sha256", "params_sha256")
+_PROBE_FIELDS = ("endpoint", "route_alias", "route_config_identity", "model", "operation", "task_id",
+                 "input_sha256", "params_sha256")
 
 
 def _probe_path(batch_dir, key):
     return Path(batch_dir) / "probes" / (hashlib.sha256(canonical(key)).hexdigest() + ".json")
 
 
-def load_probe(batch_dir: Path, endpoint: str, task: dict):
+def load_probe(batch_dir: Path, endpoint: str, task: dict, *, route_alias=None,
+               route_config_identity=None):
     from .workbench import _checked
 
-    key = _probe_key(endpoint, task)
+    key = _probe_key(endpoint, task, route_alias=route_alias,
+                     route_config_identity=route_config_identity)
     try:
         path = _checked(_probe_path(batch_dir, key))
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        # Files written before route binding remain usable only when the caller
+        # has no route identity to compare. A newly identified route must not
+        # inherit such a probe.
+        if route_alias is not None or route_config_identity is not None:
+            return None
+        legacy = _legacy_probe_key(endpoint, task)
+        try:
+            path = _checked(_probe_path(batch_dir, legacy))
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return record if isinstance(record, dict) and all(record.get(k) == v for k, v in legacy.items()) else None
     return record if isinstance(record, dict) and all(record.get(k) == v for k, v in key.items()) else None
 
 
