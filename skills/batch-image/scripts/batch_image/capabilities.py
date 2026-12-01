@@ -391,3 +391,9 @@ def load_probe(batch_dir: Path, endpoint: str, task: dict):
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) and all(record.get(k) == v for k, v in key.items()) else None
+
+
+def merge_model_metadata(model_id: str, gateway_row: dict | None = None) -> dict:
+    """合并内置官方元数据与本次网关返回；网关声明保持实时权威。"""
+    from .builtin_catalog import merge_model_metadata as _merge
+    return _merge(model_id, gateway_row)
