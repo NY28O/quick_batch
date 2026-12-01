@@ -4,7 +4,9 @@ Quick Batch 提供 Windows 桌面工作台和独立命令行。桌面版用于�
 
 ## Windows 桌面工作台
 
-双击当前源码构建的 `BatchImageExport.exe`。已从 Releases 下载的旧版以对应版本的功能为准。使用源码时，先运行 `python -m pip install -r requirements.txt`，再运行 `python -B .\skills\batch-image\scripts\workbench_app.py`。数据默认保存在当前用户的应用数据目录；源码启动可用 `--workspace` 指定专用目录。
+`BatchImageExport.exe` 是可单独运行的 Windows x64 工作台，双击即可启动，无需仓库、Python 或 Codex 插件。EXE 使用构建时的版本，源码更新后需重新打包并替换 EXE 才会获得新功能。包体范围、外部数据与重打包条件见 [Windows 桌面工作台构建说明](docs/build-export-ui.md)。
+
+使用源码时，先运行 `python -m pip install -r requirements.txt`，再运行 `python -B .\skills\batch-image\scripts\workbench_app.py`。数据默认保存在 `%LOCALAPPDATA%\Quick Batch`，EXE 和源码均可用 `--workspace` 指定专用目录。
 
 1. **批次准备**：选择原图库，按文件名或组号筛选，任意勾选图片。命名预设可保存批量提示词和逐图模板，例如内置的「温暖家居」。逐图模板会追加到每张图的默认提示词；选中单张图可直接改写完整提示词。冻结只在本地执行。
 2. **批量提交**：点击「刷新模型」，自动读取本机 Codex++ 网关配置并加载生图模型；使用其他网关时，先填写其地址和密钥。勾选本次任务，设置背景与并发上限。运行时可以滚动列表查看进度。人工继续可沿用保护值或指定恢复并发；已成功和待核查的任务不会随续跑重发。选择历史运行，可用「检测待核查」检查已经登记的本地回图；选中待核查行并确认后，也可按原运行配置单独重跑，原运行记录保留。
