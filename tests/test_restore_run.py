@@ -1,0 +1,147 @@
+from pathlib import Path
+import sys
+import tempfile
+from threading import Event
+import unittest
+
+from PIL import Image
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills/batch-image/scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from batch_image.manifest import read_json, sha
+from batch_image.restore_run import compare_run, list_run_images, restore_run
+from batch_image.runner import write_json
+from batch_image.workbench import create_candidate_snapshot, create_run_snapshot, record_artifact
+
+
+class RestoreRunTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.library, self.batch = root / "source", root / "batches" / "demo"
+        self.library.mkdir()
+        for task in ("one", "two", "three"):
+            self._png(self.library / (task + ".png"), "#1188ff", (3, 3, 13, 13))
+        create_candidate_snapshot(self.library, [{"id": name, "path": name + ".png"}
+                                  for name in ("one", "two", "three")],
+                                  {"prompt": "编辑原图"}, self.batch)
+        self.run_id = create_run_snapshot(self.batch, ["one", "two", "three"], "example",
+                                          "transparent", {})["run_id"]
+        self.run = self.batch / "runs" / self.run_id
+        (self.run / "requests").mkdir()
+
+    @staticmethod
+    def _png(path, color, box):
+        original = Image.new("RGBA", (16, 16))
+        original.paste(color, box)
+        original.save(path)
+
+    def _raws(self, task, *colors, mismatch=False):
+        directory = self.run / "raw" / task
+        directory.mkdir(parents=True)
+        records, outputs = [], []
+        for index, color in enumerate(colors, 1):
+            path = directory / f"{index:03}.png"
+            self._png(path, color, (2, 4, 12, 14))
+            digest = sha(path.read_bytes())
+            records.append(record_artifact(self.batch, "raw", path,
+                                           {"run_id": self.run_id, "task_id": task, "index": index}))
+            outputs.append({"path": path.relative_to(self.run).as_posix(),
+                            "sha256": sha(b"wrong") if mismatch else digest})
+        write_json(self.run / "requests" / f"{task}.json",
+                   {"id": task, "state": "done", "outputs": outputs})
+        return records
+
+    def test_restores_each_output_including_sibling_outputs_and_lists_missing_task(self):
+        outputs = self._raws("one", "#f00", "#0f0") + self._raws("two", "#00f")
+        self.assertEqual([row["id"] for row in list_run_images(self.batch, self.run_id)
+                          if row["selected"]], [row["id"] for row in outputs])
+
+        restored = restore_run(self.batch, self.run_id)
+
+        self.assertEqual(len(restored), 3)
+        self.assertEqual({row["status"] for row in restored}, {"passed"})
+        self.assertEqual({row["id"] for row in restored}, {row["id"] for row in outputs})
+        for row in restored:
+            self.assertEqual(row["diagnostics"]["iou"], 1.0)
+            self.assertTrue(Path(row["restored_path"]).is_file())
+        missing = list_run_images(self.batch, self.run_id)[-1]
+        self.assertEqual(missing["task_id"], "three")
+        self.assertEqual(missing["status"], "missing")
+        self.assertFalse(missing["selected"])
+        self.assertEqual(len(read_json(self.run / "restore-report.json")["rows"]), 3)
+        self.assertFalse((self.run / "compare").exists())
+
+    def test_mismatched_pairing_and_source_hash_are_reported_without_creating_restore_directory(self):
+        self._raws("one", "#f00", mismatch=True)
+        self._raws("two", "#0f0")
+        self._png(self.library / "two.png", "#aaa", (3, 3, 13, 13))
+
+        rows = {row["task_id"]: row for row in restore_run(self.batch, self.run_id)}
+
+        self.assertIn("记录", " ".join(rows["one"]["diagnostics"]["issues"]))
+        self.assertIn("原图", " ".join(rows["two"]["diagnostics"]["issues"]))
+        self.assertFalse((self.run / "restore").exists())
+        self.assertFalse((self.run / "compare").exists())
+
+    def test_generates_comparison_only_for_explicit_rows_including_missing_restoration(self):
+        a, b = self._raws("one", "#f00", "#0f0")
+        c, = self._raws("two", "#00f")
+        restore_run(self.batch, self.run_id, [a["id"]])
+
+        compared = compare_run(self.batch, self.run_id, [a["id"], b["id"]], dark=True)
+
+        self.assertEqual({row["id"] for row in compared}, {a["id"], b["id"]})
+        registry = read_json(self.batch / "resources.json")
+        self.assertEqual({row["source"]["raw_id"] for row in registry if row["kind"] == "compare"},
+                         {a["id"], b["id"]})
+        self.assertNotIn(c["id"], {row["id"] for row in compared})
+        for row in compared:
+            with Image.open(row["comparison_path"]) as image:
+                self.assertEqual(image.format, "PNG")
+
+    def test_cancelled_restore_and_empty_comparison_do_not_create_outputs(self):
+        raw, = self._raws("one", "#f00")
+        stopped = Event()
+        stopped.set()
+        self.assertEqual(restore_run(self.batch, self.run_id, [raw["id"]], stopped), [])
+        self.assertEqual(compare_run(self.batch, self.run_id, []), [])
+        self.assertFalse((self.run / "restore").exists())
+        self.assertFalse((self.run / "compare").exists())
+        self.assertFalse((self.run / "restore-report.json").exists())
+
+    def test_report_cannot_pair_a_restoration_from_another_task(self):
+        first, = self._raws("one", "#f00")
+        self._raws("two", "#00f")
+        rows = restore_run(self.batch, self.run_id)
+        report_path = self.run / "restore-report.json"
+        report = read_json(report_path)
+        report["rows"][0]["restored_path"] = rows[1]["restored_path"]
+        write_json(report_path, report)
+
+        row = next(item for item in list_run_images(self.batch, self.run_id) if item["id"] == first["id"])
+
+        self.assertIsNone(row["restored_path"])
+        self.assertNotEqual(row["status"], "passed")
+
+    def test_removed_restore_can_be_recovered_again_without_overwriting_a_replacement(self):
+        raw, = self._raws("one", "#f00")
+        first, = restore_run(self.batch, self.run_id, [raw["id"]])
+        path = Path(first["restored_path"])
+        saved = path.read_bytes()
+        path.unlink()
+        path.write_bytes(saved)
+
+        row = list_run_images(self.batch, self.run_id)[0]
+        self.assertIsNone(row["restored_path"])
+        second, = restore_run(self.batch, self.run_id, [raw["id"]])
+
+        self.assertNotEqual(second["restored_path"], str(path))
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(Path(second["restored_path"]).read_bytes(), saved)
+
+
+if __name__ == "__main__":
+    unittest.main()

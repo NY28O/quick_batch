@@ -1,0 +1,347 @@
+"""桌面工作台的本地快照与批次资源登记。"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import stat
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+
+from .manifest import RESERVED, TASK_ID, canonical, read_json, read_source, sha
+from .runner import batch_lock
+
+
+_RUNTIME_KEYS = {
+    "model", "background", "transparent_background", "concurrency", "max_concurrency",
+    "scheduler",
+}
+_LOCAL_KINDS = ("raw", "restore", "compare", "exports")
+_RUN_ID = re.compile(r"[0-9a-f]{32}")
+_registry_guard = threading.Lock()
+
+
+def batch_operation(batch_dir: Path):
+    """桌面提交、恢复、导出与清理使用同一个批次锁。"""
+    folder = _checked(batch_dir)
+    _checked(folder / ".lock", missing_ok=True)
+    return batch_lock(folder)
+
+
+def list_workbench_batches(workspace: Path) -> list[tuple[Path, dict]]:
+    root = _checked(Path(workspace) / "batches", missing_ok=True)
+    found = []
+    if root.is_dir():
+        for path in sorted(root.iterdir(), reverse=True):
+            try:
+                found.append((path, load_candidate_snapshot(path)))
+            except (OSError, ValueError, TypeError):
+                continue
+    return found
+
+
+def list_workbench_runs(batch_dir: Path) -> list[dict]:
+    root = _checked(Path(batch_dir) / "runs", missing_ok=True)
+    found = []
+    if root.is_dir():
+        for path in root.iterdir():
+            try:
+                found.append((_checked(path / "run.json").stat().st_mtime_ns, load_run_snapshot(batch_dir, path.name)))
+            except (OSError, ValueError, TypeError):
+                continue
+    return [row for _, row in sorted(found, key=lambda row: row[0], reverse=True)]
+
+
+def _checked(path: Path, *, missing_ok: bool = False) -> Path:
+    """检查实际路径各层，不跟随符号链接或 Windows 目录连接点。"""
+    path = Path(os.path.abspath(path))
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+        else:
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise ValueError(f"路径包含链接：{part}")
+    return path
+
+
+def _relative(value) -> Path:
+    path = Path(value)
+    if path.anchor or not path.parts or any(
+        part == ".." or ":" in part or part.endswith((" ", ".")) for part in path.parts
+    ):
+        raise ValueError(f"需要安全的相对路径：{value}")
+    return path
+
+
+def _write(path: Path, doc, *, once: bool = True) -> None:
+    content = canonical(doc) + b"\n"
+    _checked(path, missing_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".quick-batch-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            if once:
+                os.link(temporary, path)
+            else:
+                os.replace(temporary, path)
+        except FileExistsError as exc:
+            raise ValueError(f"快照已存在：{path}") from exc
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+
+
+def _object(value, label: str) -> dict:
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        raise ValueError(f"{label}须为 JSON 对象")
+    try:
+        return json.loads(canonical(value))
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError(f"{label}包含无效值") from exc
+
+
+def _params(value) -> dict:
+    return {key: val for key, val in _object(value, "请求参数").items()
+            if key not in _RUNTIME_KEYS and key != "prompt"}
+
+
+def _source(path: Path, task: dict) -> tuple[Path, bytes]:
+    try:
+        source = _checked(path / _relative(task["path"]))
+        return source, read_source(source)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise ValueError(f"无法读取候选原图：{task.get('id')}") from exc
+
+
+def create_candidate_snapshot(source_dir: Path, selected: list[dict], preset: dict, batch_dir: Path) -> dict:
+    """selected 每项为 id、相对 path，以及可选的 prompt 和 params 覆盖。"""
+    from PIL import Image
+
+    source_dir = _checked(source_dir)
+    batch_dir = _checked(batch_dir, missing_ok=True)
+    if not source_dir.is_dir() or batch_dir.is_relative_to(source_dir):
+        raise ValueError("批次目录不能位于原图库内")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("至少选择一张图片")
+
+    preset = _object(preset, "预设")
+    frozen_preset = {
+        key: preset[key] for key in ("name", "prompt") if key in preset
+    }
+    # 兼容平铺预设，落盘统一为显式参数对象。
+    defaults = _params({key: val for key, val in preset.items() if key not in {"name", "params"}})
+    defaults.update(_params(preset.get("params", {})))
+    frozen_preset["params"] = defaults
+    rows, seen = [], set()
+    for task in selected:
+        if not isinstance(task, dict) or not isinstance(task.get("path"), (str, Path)):
+            raise ValueError("候选项须提供 id 和原图路径")
+        task_id = task.get("id")
+        if (not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id) or RESERVED.fullmatch(task_id)
+                or task_id.lower() in seen):
+            raise ValueError(f"候选任务 ID 无效或重复：{task_id}")
+        seen.add(task_id.lower())
+        prompt = task.get("prompt", preset.get("prompt"))
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"候选任务没有有效提示词：{task_id}")
+        params = {**defaults, **_params(task.get("params", {}))}
+        path, data = _source(source_dir, task)
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                width, height = image.size
+                image.verify()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise ValueError(f"候选原图无效：{path}") from exc
+        rows.append({"id": task_id, "path": path.relative_to(source_dir).as_posix(),
+                     "prompt": prompt, "params": params, "sha256": sha(data),
+                     "size": {"width": width, "height": height}})
+    result = {"schema": 1, "source_dir": str(source_dir), "selected": rows, "preset": frozen_preset}
+    _write(batch_dir / "candidate.json", result)
+    return result
+
+
+def load_candidate_snapshot(batch_dir: Path) -> dict:
+    result = read_json(_checked(Path(batch_dir) / "candidate.json"))
+    if (not isinstance(result, dict) or result.get("schema") != 1
+            or not isinstance(result.get("source_dir"), str) or not Path(result["source_dir"]).is_absolute()
+            or not isinstance(result.get("selected"), list)
+            or not result["selected"] or not all(
+                isinstance(row, dict) and isinstance(row.get("id"), str) for row in result["selected"]
+            )):
+        raise ValueError("候选快照格式无效")
+    return result
+
+
+def _selected(candidate: dict, ids: list[str]) -> list[dict]:
+    available = {row["id"]: row for row in candidate["selected"]}
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(value, str) or value not in available for value in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("运行至少选择一个候选任务，且所选 ID 不可重复")
+    return [available[task_id] for task_id in ids]
+
+
+def _verify(candidate: dict, ids: list[str]) -> list[dict]:
+    source_dir = Path(candidate["source_dir"])
+    jobs = []
+    for task in _selected(candidate, ids):
+        path, data = _source(source_dir, task)
+        if sha(data) != task.get("sha256"):
+            raise ValueError(f"候选原图已变更：{task['id']}")
+        jobs.append({**task, "source_path": str(path)})
+    return jobs
+
+
+def _run_path(batch_dir: Path, run_id: str) -> Path:
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+        raise ValueError("运行 ID 无效")
+    return Path(batch_dir) / "runs" / run_id
+
+
+def create_run_snapshot(batch_dir: Path, selected_ids: list[str], model: str, background: str, scheduler: dict) -> dict:
+    if any(not isinstance(value, str) or not value.strip() for value in (model, background)):
+        raise ValueError("请选择运行模型和背景")
+    result = {"schema": 1, "run_id": uuid.uuid4().hex, "model": model, "background": background,
+              "scheduler": _object(scheduler, "调度设置")}
+    candidate = load_candidate_snapshot(batch_dir)
+    result["selected_ids"] = [row["id"] for row in _verify(candidate, selected_ids)]
+    result["candidate_sha256"] = sha(canonical(candidate))
+    _write(_run_path(batch_dir, result["run_id"]) / "run.json", result)
+    return result
+
+
+def load_run_snapshot(batch_dir: Path, run_id: str) -> dict:
+    result = read_json(_checked(_run_path(batch_dir, run_id) / "run.json"))
+    if not isinstance(result, dict) or result.get("schema") != 1 or result.get("run_id") != run_id:
+        raise ValueError("运行快照格式无效")
+    return result
+
+
+def validate_run_sources(batch_dir: Path, run_id: str) -> list[dict]:
+    """在提交前复核来源，按选中顺序返回包含 source_path 的任务。"""
+    run = load_run_snapshot(batch_dir, run_id)
+    candidate = load_candidate_snapshot(batch_dir)
+    if run.get("candidate_sha256") != sha(canonical(candidate)):
+        raise ValueError("候选快照与运行记录不一致")
+    return _verify(candidate, run.get("selected_ids"))
+
+
+def _artifact_identity(path: Path) -> tuple[dict, str]:
+    def identity(info):
+        return {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size,
+                "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns,
+                "links": info.st_nlink}
+
+    info = _checked(path).stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+        raise ValueError(f"产物不是可验证的独立文件：{path}")
+    expected = identity(info)
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        if identity(os.fstat(stream.fileno())) != expected:
+            raise ValueError(f"产物读取前已变化：{path}")
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if identity(os.fstat(stream.fileno())) != expected or identity(_checked(path).stat()) != expected:
+            raise ValueError(f"产物读取时已变化：{path}")
+    return expected, digest.hexdigest()
+
+
+def _records(batch_dir: Path) -> list[dict]:
+    try:
+        rows = read_json(_checked(batch_dir / "resources.json"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("资源登记格式无效")
+    return rows
+
+
+def _artifact_path(batch_dir: Path, kind: str, path: Path, source: dict) -> Path:
+    if kind not in _LOCAL_KINDS:
+        raise ValueError(f"未知产物类别：{kind}")
+    run_id, task_id = source.get("run_id"), source.get("task_id")
+    run = load_run_snapshot(batch_dir, run_id)
+    if task_id not in run["selected_ids"]:
+        raise ValueError("产物须关联该运行的候选任务")
+    root = _run_path(batch_dir, run_id) / kind
+    if not path.is_relative_to(root) or path == root:
+        raise ValueError(f"产物必须位于本次运行的 {kind} 目录内")
+    return _checked(path)
+
+
+def record_artifact(batch_dir: Path, kind: str, path: Path, source: dict, *, owned_dirs=()) -> dict:
+    """登记已写入的批次内产物；不创建产物目录。"""
+    batch_dir = _checked(batch_dir)
+    path = Path(path)
+    if not path.is_absolute():
+        path = batch_dir / _relative(path)
+    elif ".." in path.parts:
+        raise ValueError("产物路径不能包含上级导航")
+    source = _object(source, "来源")
+    with _registry_guard:
+        path = _artifact_path(batch_dir, kind, path, source)
+        identity, digest = _artifact_identity(path)
+        relative = path.relative_to(batch_dir).as_posix()
+        root = _run_path(batch_dir, source["run_id"]) / kind
+        owned = {}
+        for directory in owned_dirs:
+            directory = _checked(Path(directory))
+            if directory not in (root, root / source["task_id"]) or directory not in path.parents:
+                raise ValueError("产物目录归属超出本次写入范围")
+            info = directory.stat()
+            if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+                raise ValueError("无法核对产物目录身份")
+            owned[directory.relative_to(batch_dir).as_posix()] = [info.st_dev, info.st_ino, info.st_ctime_ns] if os.name == "nt" else [info.st_dev, info.st_ino]
+        rows = _records(batch_dir)
+        for row in rows:
+            if row["relative"].casefold() == relative.casefold():
+                if row["identity"] == identity and row["sha256"] == digest and row["source"] == source:
+                    return row
+                raise ValueError(f"同名产物与已有登记不符：{path}")
+        row = {"id": uuid.uuid4().hex, "kind": kind, "relative": relative, "source": source,
+               "identity": identity, "sha256": digest, "size": identity["size"]}
+        if owned:
+            row["owned_dirs"] = owned
+        _write(batch_dir / "resources.json", [*rows, row], once=False)
+        return row
+
+
+def scan_resources(workspace: Path) -> dict:
+    """统计指定批次的已登记文件；不搜索原图库或其他目录。"""
+    workspace = _checked(workspace, missing_ok=True)
+    items, by_kind, total = [], {}, 0
+    with _registry_guard:
+        for row in _records(workspace):
+            path = workspace / _relative(row["relative"])
+            try:
+                path = _artifact_path(workspace, row["kind"], path, row["source"])
+                current, digest = _artifact_identity(path)
+                status = "present" if current == row["identity"] and digest == row["sha256"] else "replaced"
+            except FileNotFoundError:
+                status = "missing"
+            except (OSError, ValueError):
+                status = "unavailable"
+            size = row["size"] if status == "present" else 0
+            items.append({**row, "path": str(path), "status": status, "current_size": size})
+            summary = by_kind.setdefault(row["kind"], {"count": 0, "bytes": 0})
+            if status == "present":
+                summary["count"] += 1
+                summary["bytes"] += size
+                total += size
+    return {"workspace": str(workspace), "items": items, "by_kind": by_kind, "total_bytes": total}

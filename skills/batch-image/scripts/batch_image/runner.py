@@ -2,7 +2,7 @@
 
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -13,13 +13,17 @@ from pathlib import Path
 import re
 import statistics
 import tempfile
+from threading import Event, Lock
 import time
+from urllib.parse import urlsplit
 
 from . import provider
-from .manifest import canonical, read_json, read_source, sha, valid_int
+from .manifest import MAX_CONCURRENCY, canonical, read_json, read_source, sha, valid_int
 
 VALID_STATES = {"pending", "sending", "done", "failed", "uncertain", "blocked"}
 SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+_gateway_guard = Lock()
+_active_gateways = set()
 
 
 def write_json(path, value):
@@ -59,6 +63,7 @@ class Batch:
         self.cooldown = folder / "cooldown.json"
         self.performance = folder / "performance.json"
         self.snapshot = folder / "snapshot.json"
+        self.adaptive_policy = folder / "scheduler.json"
 
     def init(self, plan):
         self.folder.mkdir(parents=True, exist_ok=False)
@@ -89,6 +94,18 @@ class Batch:
         write_json(self.states / (task["id"] + ".json"), {
             "id": task["id"], "state": state, "updated_at": round(time.time(), 3), **details,
         })
+
+    def output_folder(self, task):
+        self.images.mkdir(exist_ok=True)
+        path = self.images / task["id"]
+        path.mkdir(exist_ok=False)
+        return path, ()
+
+    def save_output(self, task, path, data, *, owned_dirs=()):
+        with path.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     def limits(self, plan):
         configured = plan["concurrency"]
@@ -127,12 +144,14 @@ def make_request(task):
     return provider.prepare(task, inputs)
 
 
-def submit(batch, task, endpoint, api_key):
+def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None):
     try:
         prepared = make_request(task)
     except (OSError, TypeError, ValueError):
         return "blocked", {"reason": "input_unavailable_or_changed"}, None
 
+    if can_send is not None and not can_send():
+        return "pending", {}, None
     started = time.perf_counter()
     try:
         response = provider.send(endpoint, api_key, prepared, 180)
@@ -141,6 +160,8 @@ def submit(batch, task, endpoint, api_key):
         outcome = "uncertain", {"reason": "no_confirmed_response"}, None
     else:
         http_end = time.perf_counter()
+        if on_halt is not None and response.status in (401, 403, 429):
+            on_halt()
         outcome = process_response(batch, task, response, api_key)
     outcome[1]["_timing"] = (started, http_end, time.perf_counter())
     return outcome
@@ -168,17 +189,13 @@ def process_response(batch, task, response, api_key):
     saved = []
     try:
         if received:
-            dest = batch.images / task["id"]
-            dest.mkdir(exist_ok=False)
+            dest, owned_dirs = batch.output_folder(task)
             for index, ext, data in received:
                 image = dest / f"{index:03d}.{ext}"
-                with image.open("xb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+                batch.save_output(task, image, data, owned_dirs=owned_dirs)
                 saved.append({"path": image.relative_to(batch.folder).as_posix(),
                               "sha256": hashlib.sha256(data).hexdigest()})
-    except OSError:
+    except (OSError, ValueError):
         return "uncertain", {**result, "reason": "output_io_error", "outputs": saved}, None
     result["outputs"] = saved
     result["expected_images"] = expected
@@ -190,16 +207,155 @@ def process_response(batch, task, response, api_key):
     return "done", result, None
 
 
-def retry_wait(value):
-    if value:
+def retry_wait(value, fallback=15):
+    if type(value) is int and 0 <= value < 10 ** 12:
+        return value
+    if isinstance(value, str) and value:
         if value.isascii() and value.isdecimal() and len(value) <= 12:
             return int(value)
         try:
             parsed = parsedate_to_datetime(value)
-            return max(0, parsed.replace(tzinfo=timezone.utc).timestamp() - time.time()) if parsed.tzinfo is None else max(0, parsed.timestamp() - time.time())
-        except (ValueError, OverflowError, TypeError):
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0, parsed.timestamp() - time.time())
+        except (ValueError, OverflowError, TypeError, OSError):
             pass
-    return 15
+    return fallback
+
+
+class AdaptiveSchedulerPolicy:
+    def __init__(self, *, executor_limit, gateway_limit=None, user_limit=None, start=2):
+        limits = [bound for bound in (executor_limit, gateway_limit, user_limit) if bound is not None]
+        if any(type(bound) is not int or bound < 1 for bound in limits):
+            raise ValueError("并发上限必须为正整数")
+        self.limit = min(limits)
+        self.current = min(start, self.limit)
+        self.success_streak = 0
+        self.service_streak = 0
+        self.rate_limit_recoveries = 0
+        self.state = "ready"
+        self.reason = None
+        self.not_before = 0
+
+    @property
+    def paused(self):
+        return self.state in {"cooldown", "paused"}
+
+    def success(self, *, pending=True):
+        self.service_streak = 0
+        self.success_streak += 1
+        if self.success_streak < 8:
+            return False
+        self.success_streak = 0
+        if pending and self.current < self.limit:
+            self.current += 1
+            return True
+        return False
+
+    def uncertain(self):
+        self.success_streak = self.service_streak = 0
+
+    def service_error(self):
+        self.success_streak = 0
+        self.service_streak += 1
+        if self.service_streak == 3:
+            self.current = max(1, self.current // 2)
+            self.state, self.reason = "paused", "service_errors"
+            return True
+        return False
+
+    def rate_limited(self, retry_after):
+        self.current = max(1, self.current // 2)
+        self.uncertain()
+        seconds = self.cooldown_seconds(retry_after)
+        self.not_before = time.time() + seconds
+        if self.rate_limit_recoveries >= 3:
+            self.state, self.reason = "paused", "rate_limit_exhausted"
+        else:
+            self.state, self.reason = "cooldown", "rate_limit"
+        return {"stop_dispatch": True, "cooldown_seconds": seconds}
+
+    def cooldown_seconds(self, retry_after):
+        return retry_wait(retry_after, (15, 30, 60)[min(self.rate_limit_recoveries, 2)])
+
+    def clear_pause(self):
+        if self.state == "cooldown":
+            self.rate_limit_recoveries += 1
+            self.state, self.reason, self.not_before = "running", None, 0
+
+    def pause_manual(self):
+        self.state, self.reason = "paused", "manual"
+
+    def resume_manual(self):
+        if self.state == "paused":
+            if self.reason == "rate_limit_exhausted" or self.rate_limit_recoveries >= 3:
+                self.rate_limit_recoveries = 0
+            if self.not_before:
+                self.state, self.reason = "cooldown", "rate_limit"
+            else:
+                self.state, self.reason = "running", None
+            self.service_streak = 0
+
+    def snapshot(self):
+        return {"state": self.state, "reason": self.reason, "concurrency": self.current,
+                "limit": self.limit, "success_streak": self.success_streak,
+                "service_streak": self.service_streak, "not_before": self.not_before,
+                "rate_limit_recoveries": self.rate_limit_recoveries}
+
+
+def _load_adaptive_policy(batch, plan, gateway_cap):
+    policy = AdaptiveSchedulerPolicy(executor_limit=MAX_CONCURRENCY, gateway_limit=gateway_cap,
+                                     user_limit=plan["concurrency"])
+    try:
+        record = read_json(batch.adaptive_policy)
+    except FileNotFoundError:
+        return policy
+    if not isinstance(record, dict) or not valid_int(record.get("concurrency"), 1, MAX_CONCURRENCY):
+        raise ValueError("批次调度记录无效")
+    deadline = record.get("not_before")
+    if (type(deadline) not in (int, float) or not 0 <= deadline < 10 ** 14
+            or record.get("state") not in ("ready", "running", "pausing", "paused", "cooldown", "finished")
+            or record.get("reason") not in (None, "manual", "rate_limit", "rate_limit_exhausted", "service_errors", "auth")
+            or not valid_int(record.get("rate_limit_recoveries"), 0, 3)
+            or not valid_int(record.get("success_streak"), 0, 7)
+            or not valid_int(record.get("service_streak"), 0, 3)):
+        raise ValueError("批次调度记录无效")
+    policy.current = min(policy.limit, record["concurrency"])
+    policy.not_before = deadline
+    policy.state, policy.reason = record["state"], record["reason"]
+    policy.success_streak, policy.service_streak = record["success_streak"], record["service_streak"]
+    policy.rate_limit_recoveries = record["rate_limit_recoveries"]
+    return policy
+
+
+def _adaptive_report(batch, rows, policy):
+    result = {"batch_dir": str(batch.folder), "requests": list(rows),
+              "counts": dict(Counter(row["state"] for row in rows)),
+              "next_concurrency": policy.current, "scheduler": policy.snapshot()}
+    remaining = policy.not_before - time.time()
+    if remaining > 0:
+        result["resume_after_seconds"] = math.ceil(remaining)
+    if batch.performance.is_file():
+        result["performance"] = read_json(batch.performance)
+    return result
+
+
+def adaptive_status(batch, plan, *, gateway_cap=None):
+    with ExitStack() as lock:
+        try:
+            lock.enter_context(batch_lock(batch.folder))
+            active = False
+        except ValueError:
+            active = True
+        policy = _load_adaptive_policy(batch, plan, gateway_cap)
+        rows = [batch.get(task) for task in plan["requests"]]
+        if not active:
+            stale = any(row["state"] == "sending" for row in rows)
+            rows = [{**row, "state": "uncertain", "reason": "previous_process_interrupted"}
+                    if row["state"] == "sending" else row for row in rows]
+            if policy.state in ("running", "pausing") or (policy.state == "ready" and stale):
+                policy.state, policy.reason = "paused", "interrupted"
+        return _adaptive_report(batch, rows, policy)
 
 
 def performance_summary(samples, *, configured, cap, elapsed):
@@ -228,7 +384,7 @@ def performance_summary(samples, *, configured, cap, elapsed):
     }
 
 
-def schedule(batch, plan, api_key):
+def _fixed_schedule(batch, plan, api_key):
     pending = deque()
     for task in plan["requests"]:
         state = batch.get(task)["state"]
@@ -272,3 +428,156 @@ def schedule(batch, plan, api_key):
                                       elapsed=time.perf_counter() - started)
         write_json(batch.performance, summary)
     return batch.status(plan)
+
+
+def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, gateway_cap=None):
+    stop_event = stop_event or Event()
+    endpoint = provider.validate_endpoint(plan["endpoint"])
+    parts = urlsplit(endpoint)
+    key = (parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), parts.path)
+    with _gateway_guard:
+        if key in _active_gateways:
+            raise ValueError("同一网关已有其他运行正在提交")
+        _active_gateways.add(key)
+    try:
+        policy = _load_adaptive_policy(batch, plan, gateway_cap)
+        pending, rows = deque(), {}
+        for task in plan["requests"]:
+            state = batch.get(task)["state"]
+            if state == "sending":
+                batch.set(task, "uncertain", reason="previous_process_interrupted")
+            elif state in ("pending", "blocked"):
+                pending.append(task)
+            rows[task["id"]] = batch.get(task)
+        counts = Counter(row["state"] for row in rows.values())
+        active, samples = {}, []
+        halted = Event()
+        limited_in_round = False
+        used_cap = policy.current
+
+        def can_send():
+            return not (stop_event.is_set() or halted.is_set())
+
+        def set_state(task, state, **details):
+            task_id = task["id"]
+            counts[rows[task_id]["state"]] -= 1
+            batch.set(task, state, **details)
+            rows[task_id] = batch.get(task)
+            counts[state] += 1
+            return rows[task_id]
+
+        def publish(kind, *, row=None, persist=False):
+            snapshot = policy.snapshot()
+            if persist:
+                write_json(batch.adaptive_policy, snapshot)
+            if on_event is not None:
+                if active and policy.paused:
+                    snapshot = {**snapshot, "state": "pausing"}
+                event = {"type": kind, "scheduler": snapshot, "counts": dict(+counts)}
+                if row is not None:
+                    event.update(task=row["id"], state=dict(row))
+                on_event(event)
+
+        if not stop_event.is_set() and pending:
+            policy.resume_manual()
+            if policy.state != "cooldown":
+                policy.state, policy.reason = "running", None
+        started = time.perf_counter()
+        publish("started", persist=True)
+        with ThreadPoolExecutor(max_workers=policy.limit) as pool:
+            while True:
+                if stop_event.is_set() and policy.reason != "manual":
+                    policy.pause_manual()
+                    publish("pausing" if active else "paused", persist=True)
+                if not active:
+                    if policy.state == "paused":
+                        break
+                    if not pending:
+                        policy.state, policy.reason, policy.not_before = "finished", None, 0
+                        break
+                    if policy.state == "cooldown":
+                        publish("cooldown", persist=True)
+                        while not stop_event.is_set():
+                            remaining = policy.not_before - time.time()
+                            if remaining <= 0:
+                                break
+                            stop_event.wait(min(remaining, 60))
+                        if stop_event.is_set():
+                            continue
+                        policy.clear_pause()
+                        limited_in_round = False
+                        halted.clear()
+                        publish("resumed", persist=True)
+                while pending and not policy.paused and len(active) < policy.current and can_send():
+                    if any(future.done() for future in active):
+                        break
+                    task = pending.popleft()
+                    row = set_state(task, "sending")
+                    active[pool.submit(submit, batch, task, endpoint, api_key,
+                                       can_send=can_send, on_halt=halted.set)] = task
+                    used_cap = max(used_cap, policy.current)
+                    publish("submitted", row=row)
+                if not active:
+                    continue
+                completed, _ = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
+                # 以请求完成顺序判断连续成功或异常，而非 future 集合的迭代顺序。
+                results = [(active.pop(future), *future.result()) for future in completed]
+                results.sort(key=lambda result: result[2].get("_timing", (0, 0, 0))[2])
+                for task, state, details, halt in results:
+                    timing = details.pop("_timing", None)
+                    if timing is not None:
+                        details["elapsed_seconds"] = round(timing[2] - timing[0], 3)
+                        samples.append((timing, state, details))
+                    row = set_state(task, state, **details)
+                    kind = "completed"
+                    if state == "pending":
+                        pending.appendleft(task)
+                    elif halt and halt[0] == "rate_limit":
+                        if limited_in_round:
+                            policy.not_before = max(policy.not_before, time.time() + policy.cooldown_seconds(halt[1]))
+                        else:
+                            manual = policy.reason == "manual" or stop_event.is_set()
+                            auth = policy.reason == "auth"
+                            policy.rate_limited(halt[1])
+                            limited_in_round = True
+                            if manual:
+                                policy.pause_manual()
+                            elif auth:
+                                policy.state, policy.reason = "paused", "auth"
+                            kind = "rate_limited"
+                    elif halt and halt[0] == "auth":
+                        policy.uncertain()
+                        if policy.reason != "manual":
+                            policy.state, policy.reason = "paused", "auth"
+                            kind = "auth"
+                    elif state == "done":
+                        if not policy.paused and can_send() and policy.success(pending=bool(pending)):
+                            kind = "increased"
+                    elif not policy.paused:
+                        if (details.get("http_status", 0) >= 500
+                                or details.get("reason") == "no_confirmed_response"):
+                            if policy.service_error():
+                                halted.set()
+                                kind = "service_errors"
+                        else:
+                            policy.uncertain()
+                    if stop_event.is_set():
+                        policy.pause_manual()
+                    publish(kind, row=row, persist=True)
+        if samples:
+            summary = performance_summary(samples, configured=plan["concurrency"], cap=used_cap,
+                                          elapsed=time.perf_counter() - started)
+            write_json(batch.performance, summary)
+        publish(policy.state, persist=True)
+        return _adaptive_report(batch, rows.values(), policy)
+    finally:
+        with _gateway_guard:
+            _active_gateways.discard(key)
+
+
+def schedule(batch, plan, api_key, *, adaptive=False, stop_event=None, on_event=None, gateway_cap=None):
+    if not adaptive:
+        return _fixed_schedule(batch, plan, api_key)
+    with batch_lock(batch.folder):
+        return _adaptive_schedule(batch, plan, api_key, stop_event=stop_event,
+                                  on_event=on_event, gateway_cap=gateway_cap)

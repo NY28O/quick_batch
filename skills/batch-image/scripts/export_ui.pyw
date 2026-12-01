@@ -1,7 +1,7 @@
-"""Windows 图形导出工具打包入口。"""
+"""Windows 桌面工作台打包入口。"""
 
-from batch_image.export_ui import launch
+from workbench_app import launch
 
 
 if __name__ == "__main__":
-    launch()
+    raise SystemExit(launch())

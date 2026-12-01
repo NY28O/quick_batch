@@ -1,0 +1,202 @@
+"""网关模型目录、能力对照和透明背景试跑。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import io
+import json
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, ProxyHandler
+
+from PIL import Image
+
+from . import provider
+from .manifest import canonical
+
+
+@dataclass(frozen=True)
+class Catalog:
+    models: dict[str, dict]
+    max_concurrency: int | None = None
+
+
+def _json(body: bytes):
+    try:
+        return json.loads(body)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("网关返回的 JSON 无效") from exc
+
+
+def _model_rows(payload):
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if rows is None and isinstance(payload, dict):
+        rows = payload.get("models")
+    if not isinstance(rows, list):
+        raise ValueError("模型列表格式无效")
+    models = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
+            continue
+        model_id = row["id"]
+        capabilities = row.get("capabilities")
+        operations = capabilities.get("operations") if isinstance(capabilities, dict) else None
+        if isinstance(operations, list) and not {"generate", "edit"}.intersection(
+            value for value in operations if isinstance(value, str)
+        ):
+            continue
+        models.setdefault(model_id, row)
+    return models
+
+
+class Gateway:
+    def __init__(self, endpoint: str, api_key: str, *, timeout: float = 30):
+        self.endpoint = provider.validate_endpoint(endpoint)
+        if not isinstance(api_key, str) or not api_key:
+            raise ValueError("网关密钥不能为空")
+        self.api_key = api_key
+        self.timeout = timeout
+
+    def discover(self) -> Catalog:
+        request = Request(self.endpoint + "/models", headers={"Authorization": f"Bearer {self.api_key}",
+                                                               "Accept": "application/json"})
+        handlers = [provider._NoRedirect()]
+        if self.endpoint.startswith("http://"):
+            handlers.append(ProxyHandler({}))
+        try:
+            with build_opener(*handlers).open(request, timeout=self.timeout) as response:
+                body = response.read(2 * 1024 * 1024 + 1)
+        except HTTPError as exc:
+            exc.close()
+            raise ValueError(f"读取网关模型列表失败：HTTP {exc.code}") from None
+        except OSError:
+            raise ValueError("无法读取网关模型列表") from None
+        if len(body) > 2 * 1024 * 1024:
+            raise ValueError("网关模型列表过大")
+        payload = _json(body)
+        models = _model_rows(payload)
+        limit = payload.get("max_concurrency") if isinstance(payload, dict) else None
+        if type(limit) is not int or limit < 1:
+            limit = None
+        return Catalog(models=models, max_concurrency=limit)
+
+    def probe(self, task: dict) -> dict:
+        if not isinstance(task, dict) or task.get("operation") not in ("generate", "edit"):
+            raise ValueError("试跑任务必须是 generate 或 edit")
+        params = task.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("model"), str):
+            raise ValueError("试跑任务须包含模型")
+        from .runner import make_request
+
+        prepared = make_request(task)
+        result = {**_probe_key(self.endpoint, task), "outcome": "unknown"}
+        try:
+            response = provider.send(self.endpoint, self.api_key, prepared, 180)
+        except (OSError, ValueError):
+            result["reason"] = "no_confirmed_response"
+            return result
+        result["http_status"] = response.status
+        if not 200 <= response.status < 300:
+            result["reason"] = "request_rejected"
+            return result
+        try:
+            received, invalid = provider.decode_results(response.body)
+            if not invalid and len(received) == params.get("n", 1):
+                answers = []
+                for _, _, data in received:
+                    with Image.open(io.BytesIO(data)) as image:
+                        rgba = image.convert("RGBA")
+                        answers.append(rgba.getchannel("A").getextrema()[0] < 255)
+                result["outcome"] = "transparent" if all(answers) else "mixed" if any(answers) else "opaque"
+                result["transparent_count"] = sum(answers)
+                result["images_checked"] = len(answers)
+        except (ValueError, OSError, Image.DecompressionBombError):
+            pass
+        return result
+
+
+def _match(cap, value):
+    if isinstance(cap, list):
+        return value in cap
+    if isinstance(cap, dict):
+        values = cap.get("values", cap.get("enum"))
+        if isinstance(values, list):
+            return value in values
+        low, high = cap.get("min"), cap.get("max")
+        if all(bound is None or type(bound) in (int, float) for bound in (low, high)) and (low is not None or high is not None):
+            return type(value) in (int, float) and (low is None or value >= low) and (high is None or value <= high)
+    return None
+
+
+def check_parameters(catalog: Catalog, model: str, operation: str, params: dict) -> list[dict]:
+    fields = ["operation", "size", "quality", "n", "output_format", "background", "transparent_format", "restriction"]
+    cap = catalog.models.get(model)
+    if cap is None:
+        return [{"field": field, "state": "conflict", "reason": "model_missing"} for field in fields]
+    capabilities = cap.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return [{"field": field, "state": "unknown", "reason": "gateway_undeclared"} for field in fields]
+    def row(field, value, declaration, *, check=True):
+        match = _match(declaration, value) if check else None
+        return {"field": field, "value": value, "declared": declaration,
+                "state": "supported" if match is True else "conflict" if match is False else "unknown"}
+
+    effective = {"n": 1, **params}
+    rows = [row("operation", operation, capabilities.get("operations"))]
+    for field in ("size", "quality", "n", "output_format", "background"):
+        rows.append(row(field, effective.get(field), capabilities.get(field), check=field in effective))
+    transparent = params.get("background") == "transparent"
+    formats = capabilities.get("transparent_formats")
+    if transparent:
+        value = params.get("output_format")
+        rows.append(row("transparent_format", value, formats, check=value is not None))
+    else:
+        rows.append({"field": "transparent_format", "state": "supported", "reason": "not_requested",
+                     "declared": formats, "value": params.get("output_format")})
+    restrictions = capabilities.get("restrictions")
+    conflict = False
+    if isinstance(restrictions, list):
+        for restriction in restrictions:
+            when = restriction.get("when") if isinstance(restriction, dict) else None
+            if isinstance(when, dict) and all(effective.get(key) == value for key, value in when.items()):
+                allow = restriction.get("allow", {})
+                if isinstance(allow, dict) and any(_match(decl, effective[key]) is False
+                                                   for key, decl in allow.items() if key in effective):
+                    conflict = True
+    rows.append({"field": "restriction", "declared": restrictions,
+                 "state": "conflict" if conflict else "supported" if isinstance(restrictions, list) else "unknown"})
+    return rows
+
+
+def _probe_key(endpoint, task):
+    params = task.get("params", {})
+    return {"endpoint": endpoint, "model": params.get("model"), "operation": task.get("operation"),
+            "task_id": task.get("id"), "input_sha256": [item.get("sha256") for item in task.get("files", [])],
+            "params_sha256": hashlib.sha256(canonical(params)).hexdigest()}
+
+
+def save_probe(batch_dir: Path, record: dict) -> None:
+    from .workbench import _write
+
+    key = {name: record[name] for name in _PROBE_FIELDS}
+    _write(_probe_path(batch_dir, key), record, once=False)
+
+
+_PROBE_FIELDS = ("endpoint", "model", "operation", "task_id", "input_sha256", "params_sha256")
+
+
+def _probe_path(batch_dir, key):
+    return Path(batch_dir) / "probes" / (hashlib.sha256(canonical(key)).hexdigest() + ".json")
+
+
+def load_probe(batch_dir: Path, endpoint: str, task: dict):
+    from .workbench import _checked
+
+    key = _probe_key(endpoint, task)
+    try:
+        path = _checked(_probe_path(batch_dir, key))
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and all(record.get(k) == v for k, v in key.items()) else None

@@ -147,7 +147,7 @@ def reserve_name(name, source, used):
     return key
 
 
-def gallery(report):
+def gallery(report, *, manifest_link=True):
     cards = []
     for item in report["files"]:
         name = escape(item["file"])
@@ -167,7 +167,8 @@ img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#f6f7f
 figcaption{padding:8px 10px;overflow-wrap:anywhere}small{display:block;color:#455369}
 </style></head><body><header><h1>生成结果总览</h1>"""
             f'<p>{len(cards)} 张图片 · {report["selected_requests"]} 个任务 · '
-            f'<a href="export.json">查看导出清单</a></p></header><main>'
+            + ('<a href="export.json">查看导出清单</a>' if manifest_link else '')
+            + '</p></header><main>'
             + "\n".join(cards) + "</main></body></html>\n")
 
 

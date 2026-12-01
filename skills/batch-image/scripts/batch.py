@@ -69,11 +69,10 @@ def main():
             return 0
         if args.action == "export-ui":
             try:
-                from batch_image.export_ui import launch
+                from workbench_app import launch
             except ImportError as error:
-                raise ValueError("当前 Python 缺少图形界面组件 Tkinter。") from error
-            launch(args.batches)
-            return 0
+                raise ValueError("请先安装桌面组件：python -m pip install -r requirements.txt") from error
+            return launch([], legacy_batches=args.batches, initial_page="export")
         if args.action == "export":
             result = export_results(args)
             emit(result)

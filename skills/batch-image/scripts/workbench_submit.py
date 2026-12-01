@@ -1,0 +1,410 @@
+"""批量提交页面。网络操作由工作台后台线程执行。"""
+
+import math
+import os
+import time
+from queue import Empty, SimpleQueue
+
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
+                               QTableWidgetItem, QWidget)
+
+from batch_image.capabilities import Gateway
+from batch_image.manifest import MAX_CONCURRENCY
+from batch_image.submission import execute_run, preview_run, probe_task, resume_run, run_status
+from batch_image.workbench import list_workbench_batches, list_workbench_runs
+
+
+STATE = {"pending": "待发", "sending": "在途", "done": "成功", "failed": "失败", "uncertain": "待核查",
+         "blocked": "输入不可用", "running": "提交中", "paused": "已暂停", "cooldown": "冷却中",
+         "finished": "已完成", "stopped": "已停止", "attention": "待处理", "pausing": "正在暂停"}
+FIELDS = {"operation": "模式", "size": "尺寸", "quality": "质量", "n": "输出数量",
+          "output_format": "输出格式", "background": "透明背景", "transparent_format": "透明格式",
+          "restriction": "组合限制"}
+REASONS = {"rate_limited": "触发网关限流", "rate_limit": "触发网关限流", "auth": "网关权限错误",
+           "rate_limit_exhausted": "多次限流，请人工核查", "service_errors": "多次服务异常，请人工核查",
+           "interrupted": "上次运行中断", "manual": "人工暂停",
+           "no_confirmed_response": "未收到可确认的响应", "unexpected_http_status": "网关返回异常状态",
+           "request_rejected": "网关拒绝请求", "previous_process_interrupted": "上次执行时中断",
+           "output_count_or_format_mismatch": "回图的数量或格式不符",
+           "unsupported_image_response": "无法读取回图", "output_io_error": "回图写入失败",
+           "input_unavailable_or_changed": "输入不可用或已变化"}
+
+
+class SubmitController:
+    def __init__(self, window, page):
+        self.window, self.page = window, page
+        self.catalog = self.gateway = self.stop = None
+        self.busy = False
+        self.events = SimpleQueue()
+        self.rows = {}
+        self.unchecked = {}
+        self.shown_batch = None
+        self.status = QLabel("刷新模型列表后选择本次运行配置。")
+        self.status.setWordWrap(True)
+        self.batch = QComboBox()
+        self.endpoint = QLineEdit(os.environ.get("BATCH_IMAGE_BASE_URL", ""))
+        self.endpoint.setPlaceholderText("生图网关地址（含版本前缀）")
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key.setPlaceholderText("留空使用 BATCH_IMAGE_API_KEY")
+        self.model = QComboBox()
+        self.background = QCheckBox("请求透明背景")
+        self.limit = QSpinBox()
+        self.limit.setRange(1, MAX_CONCURRENCY)
+        self.limit.setValue(MAX_CONCURRENCY)
+        self.run = QComboBox()
+        self.reload = QPushButton("刷新")
+        self.fetch = QPushButton("刷新模型")
+        self.check = QPushButton("检查当前设置")
+        self.probe = QPushButton("试跑所选行")
+        self.send = QPushButton("预览并确认发送")
+        self.send.setObjectName("primary")
+        self.pause = QPushButton("暂停")
+        self.resume = QPushButton("继续此运行")
+        self.all = QPushButton("全选")
+        self.none = QPushButton("全不选")
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setVisible(False)
+        self.details.setMaximumHeight(130)
+        self.tasks = QTableWidget(0, 5)
+        self.tasks.setHorizontalHeaderLabels(["发送", "任务", "原图", "状态", "用时或原因"])
+        self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tasks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tasks.horizontalHeader().setStretchLastSection(True)
+        self.tasks.itemChanged.connect(self.remember_selection)
+        controls = QWidget()
+        form = QFormLayout(controls)
+        form.setContentsMargins(0, 0, 0, 0)
+        for title, items in (("冻结批次", [self.batch, self.reload]), ("网关", [self.endpoint, self.fetch]),
+                             ("密钥", [self.key]), ("运行设置", [self.model, self.background, QLabel("并发上限"), self.limit]),
+                             ("历史运行", [self.run, self.resume, self.pause])):
+            row = QHBoxLayout()
+            for item in items:
+                row.addWidget(item)
+            form.addRow(title, row)
+        actions = QHBoxLayout()
+        for button in (self.all, self.none, self.check, self.probe, self.send):
+            actions.addWidget(button)
+        actions.addStretch(1)
+        page.content.addWidget(controls)
+        page.content.addLayout(actions)
+        page.content.addWidget(self.status)
+        page.content.addWidget(self.tasks, 1)
+        page.content.addWidget(self.details)
+        self.reload.clicked.connect(self.refresh_batches)
+        self.batch.currentIndexChanged.connect(self.select_batch)
+        self.run.currentIndexChanged.connect(self.show_run)
+        self.fetch.clicked.connect(self.discover)
+        self.check.clicked.connect(lambda: self.preview(False))
+        self.send.clicked.connect(lambda: self.preview(True))
+        self.probe.clicked.connect(self.probe_selected)
+        self.pause.clicked.connect(self.pause_current)
+        self.resume.clicked.connect(self.resume_current)
+        self.all.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Checked))
+        self.none.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Unchecked))
+        for field in (self.endpoint, self.key):
+            field.textChanged.connect(self.forget_catalog)
+        for signal in (self.model.currentIndexChanged, self.limit.valueChanged, self.background.toggled):
+            signal.connect(self.invalidate_check)
+        self.timer = QTimer(page)
+        self.timer.setInterval(200)
+        self.timer.timeout.connect(self.drain_events)
+        self.timer.start()
+        page.on_enter = self.refresh_batches
+        self.update_buttons()
+
+    def refresh_batches(self):
+        if self.busy:
+            return
+        old = self.batch.currentData()
+        self.batch.blockSignals(True)
+        self.batch.clear()
+        try:
+            for path, candidate in list_workbench_batches(self.window.workspace):
+                self.batch.addItem(path.name, (path, candidate))
+            if old:
+                for index in range(self.batch.count()):
+                    if self.batch.itemData(index)[0] == old[0]:
+                        self.batch.setCurrentIndex(index)
+                        break
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+        finally:
+            self.batch.blockSignals(False)
+        self.select_batch()
+
+    def select_batch(self):
+        self.tasks.setRowCount(0)
+        self.rows = {}
+        selected = self.batch.currentData()
+        self.shown_batch = selected[0] if selected else None
+        if selected:
+            unchecked = self.unchecked.get(self.shown_batch, set())
+            for row, task in enumerate(selected[1]["selected"]):
+                self.tasks.insertRow(row)
+                marker = QTableWidgetItem()
+                marker.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                marker.setCheckState(Qt.CheckState.Unchecked if task["id"] in unchecked else Qt.CheckState.Checked)
+                self.tasks.setItem(row, 0, marker)
+                self.tasks.setItem(row, 1, QTableWidgetItem(task["id"]))
+                self.tasks.setItem(row, 2, QTableWidgetItem(task["path"]))
+                self.rows[task["id"]] = row
+        self.refresh_runs()
+        self.update_buttons()
+
+    def refresh_runs(self, run_id=None):
+        old = run_id or self.run.currentData()
+        self.run.blockSignals(True)
+        self.run.clear()
+        self.run.addItem("新运行", None)
+        selected = self.batch.currentData()
+        if selected:
+            for run in list_workbench_runs(selected[0]):
+                self.run.addItem(f'{run["run_id"][:8]} · {run["model"]}', run["run_id"])
+        self.run.setCurrentIndex(max(0, self.run.findData(old)))
+        self.run.blockSignals(False)
+        self.show_run()
+
+    def show_run(self):
+        if self.busy:
+            return
+        for row in self.rows.values():
+            self.tasks.setItem(row, 3, QTableWidgetItem(""))
+            self.tasks.setItem(row, 4, QTableWidgetItem(""))
+        selected, run_id = self.batch.currentData(), self.run.currentData()
+        self.last = None
+        if selected and run_id:
+            try:
+                self.show_status(run_status(selected[0], run_id))
+            except (OSError, ValueError, KeyError) as exc:
+                self.status.setText(f"无法读取运行：{exc}")
+        self.update_buttons()
+
+    def update_buttons(self):
+        enabled = not self.busy
+        selected = self.batch.currentData() is not None
+        ready = selected and self.catalog is not None and self.model.currentIndex() >= 0
+        for widget in (self.batch, self.reload, self.endpoint, self.key, self.model, self.background,
+                       self.limit, self.run, self.tasks, self.all, self.none):
+            widget.setEnabled(enabled)
+        self.fetch.setEnabled(enabled)
+        for button in (self.check, self.probe, self.send):
+            button.setEnabled(enabled and ready)
+        self.pause.setEnabled(self.stop is not None and not self.stop.is_set())
+        counts = (getattr(self, "last", None) or {}).get("counts", {})
+        self.resume.setEnabled(enabled and selected and self.run.currentData() is not None
+                               and bool(counts.get("pending") or counts.get("blocked") or counts.get("sending")))
+
+    def mark_tasks(self, state):
+        for row in self.rows.values():
+            self.tasks.item(row, 0).setCheckState(state)
+
+    def remember_selection(self, item):
+        if self.shown_batch is None or item.column() != 0:
+            return
+        task = self.tasks.item(item.row(), 1)
+        if task is None:
+            return
+        unchecked = self.unchecked.setdefault(self.shown_batch, set())
+        if item.checkState() == Qt.CheckState.Checked:
+            unchecked.discard(task.text())
+        else:
+            unchecked.add(task.text())
+        self.invalidate_check()
+
+    def invalidate_check(self):
+        self.details.clear()
+        self.details.setVisible(False)
+        self.update_buttons()
+
+    def forget_catalog(self):
+        self.catalog = self.gateway = None
+        self.model.clear()
+        self.invalidate_check()
+
+    def gateway_config(self):
+        return Gateway(self.endpoint.text().strip(), self.key.text() or os.environ.get("BATCH_IMAGE_API_KEY", ""))
+
+    def busy_job(self, function, success, *, pausable=False):
+        self.busy = True
+        def finished(value):
+            self.busy, self.stop = False, None
+            self.drain_events()
+            success(value)
+            self.update_buttons()
+
+        def failed(message):
+            self.busy, self.stop = False, None
+            self.drain_events()
+            self.status.setText(message)
+            self.update_buttons()
+
+        stop = self.window.run_job(function, finished, failed)
+        if stop is None:
+            self.busy = False
+        self.stop = stop if pausable else None
+        self.update_buttons()
+
+    def discover(self):
+        self.forget_catalog()
+        try:
+            gateway = self.gateway_config()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.status.setText("正在读取网关模型…")
+
+        def update(catalog):
+            self.gateway, self.catalog = gateway, catalog
+            for model in catalog.models:
+                self.model.addItem(model)
+            self.status.setText(f"已读取 {len(catalog.models)} 个模型。" if catalog.models else "网关未返回可选模型，请刷新。")
+
+        self.busy_job(lambda stop: gateway.discover(), update)
+
+    def settings(self):
+        return self.model.currentText(), ("transparent" if self.background.isChecked() else "default")
+
+    def selected_ids(self):
+        return [task_id for task_id, row in self.rows.items()
+                if self.tasks.item(row, 0).checkState() == Qt.CheckState.Checked]
+
+    def check_lines(self, preview):
+        states = {"supported": "支持", "conflict": "冲突", "unknown": "网关未声明"}
+        lines = []
+        for row in preview["checks"]:
+            name = FIELDS.get(row["field"], row["field"])
+            lines.append(f'{row["id"]} · {name} · {states[row["state"]]} · '
+                         f'当前 {row.get("value") if row.get("value") is not None else "未指定"} · '
+                         f'声明 {row.get("declared") if row.get("declared") is not None else "无"}')
+        if preview["probed_ids"]:
+            lines.insert(0, '正式提交仍会发送已试跑任务：' + '、'.join(preview["probed_ids"]))
+        return '\n'.join(lines)
+
+    def preview(self, sending):
+        selected = self.batch.currentData()
+        model, background = self.settings()
+        try:
+            preview = preview_run(selected[0], self.selected_ids(), self.gateway.endpoint,
+                                  self.catalog, model, background, self.limit.value())
+        except (OSError, ValueError, TypeError) as exc:
+            self.status.setText(str(exc))
+            return
+        self.details.setPlainText(self.check_lines(preview))
+        self.details.setVisible(True)
+        if preview["conflicts"]:
+            self.status.setText("网关声明存在参数冲突。请检查下方明细。")
+            return
+        unknown = "\n部分能力网关未声明，详情见检查结果。" if preview["unknown"] else ""
+        probe = ("\n已试跑任务会再次发送：" + '、'.join(preview["probed_ids"])) if preview["probed_ids"] else ""
+        self.status.setText("能力检查完成。" + unknown.strip())
+        if not sending:
+            return
+        background_label = "透明" if background == "transparent" else "模型默认"
+        answer = QMessageBox.question(self.page, "确认发送", f"原图将发送至 {preview['endpoint']}\n"
+                                      f"模型：{model}　背景：{background_label}\n"
+                                      f"任务：{preview['task_count']}　预计图片：{preview['expected_images']}\n"
+                                      f"并发：{preview['initial_concurrency']} 起步，上限 {preview['max_concurrency']}"
+                                      + unknown + probe,
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            gateway = self.gateway
+            self.status.setText("正在复核配置，准备提交…")
+            self.busy_job(lambda stop: execute_run(selected[0], preview, gateway, stop_event=stop,
+                                                 on_event=self.events.put), self.run_finished, pausable=True)
+
+    def probe_selected(self):
+        selection = self.tasks.selectionModel().selectedRows()
+        if len(selection) != 1:
+            self.status.setText("请在列表中选中一行进行试跑。")
+            return
+        task_id = self.tasks.item(selection[0].row(), 1).text()
+        selected = self.batch.currentData()[0]
+        gateway, catalog = self.gateway, self.catalog
+        model, background = self.settings()
+        answer = QMessageBox.question(self.page, "确认单项试跑", f"发送任务 {task_id} 的原图至 {gateway.endpoint}？",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.status.setText(f"正在试跑 {task_id}…")
+
+        def result(record):
+            outcome = {"transparent": "回图含真实透明像素", "opaque": "回图没有透明像素",
+                       "mixed": "只有部分回图含透明像素", "unknown": "结果待核查"}[record["outcome"]]
+            self.status.setText(f"试跑 {task_id}：{outcome}。")
+
+        self.busy_job(lambda stop: probe_task(selected, task_id, gateway, catalog, model, background), result)
+
+    def pause_current(self):
+        if self.stop:
+            self.stop.set()
+            self.status.setText("正在暂停，等待已发送请求收尾…")
+            self.update_buttons()
+
+    def resume_current(self):
+        batch, run_id = self.batch.currentData()[0], self.run.currentData()
+        try:
+            gateway = self.gateway_config()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.busy_job(lambda stop: resume_run(batch, run_id, gateway, stop_event=stop, on_event=self.events.put),
+                      self.run_finished, pausable=True)
+
+    def run_finished(self, result):
+        self.refresh_runs(result.get("run_id"))
+        self.show_status(result)
+
+    def show_row(self, item):
+        row = self.rows.get(item.get("id"))
+        if row is None:
+            return
+        self.tasks.setItem(row, 3, QTableWidgetItem(STATE.get(item.get("state"), "")))
+        reason = REASONS.get(item.get("reason"))
+        elapsed = item.get("elapsed_seconds")
+        label = " · ".join(value for value in (reason, f"{elapsed:.1f} 秒" if isinstance(elapsed, (int, float)) else None) if value)
+        self.tasks.setItem(row, 4, QTableWidgetItem(label))
+
+    def show_status(self, status):
+        self.last = status
+        for item in status.get("requests", []):
+            self.show_row(item)
+        counts = status.get("counts", {})
+        count_text = '　'.join(f'{STATE[key]} {counts.get(key, 0)}' for key in ('pending', 'sending', 'done', 'failed', 'uncertain'))
+        scheduler = status.get("scheduler", {})
+        cap = status.get("next_concurrency") or scheduler.get("concurrency")
+        state = STATE.get(scheduler.get("state"), "")
+        deadline = scheduler.get("not_before", 0)
+        remaining = max(0, math.ceil(deadline - time.time())) if deadline else status.get("resume_after_seconds")
+        reasons = REASONS.get(scheduler.get("reason"), "")
+        text = '　'.join(value for value in (state, count_text, f'并发 {cap}' if cap else '',
+                                              f'冷却 {remaining} 秒' if remaining else '', reasons) if value)
+        self.status.setText(text)
+
+    def drain_events(self):
+        if not self.events.empty():
+            updating = True
+        else:
+            updating = False
+        for _ in range(200):
+            try:
+                event = self.events.get_nowait()
+            except Empty:
+                break
+            if "counts" in event:
+                self.show_status(event)
+            if isinstance(event.get("state"), dict):
+                self.show_row(event["state"])
+        last = getattr(self, "last", None)
+        if not updating and last and last.get("scheduler", {}).get("state") == "cooldown":
+            # 计时刷新只更新显示，所有派发继续由调度器控制。
+            self.show_status({key: value for key, value in last.items() if key != "requests"})
+
+
+def build_submit(window, page):
+    page.submit = SubmitController(window, page)

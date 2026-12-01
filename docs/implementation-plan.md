@@ -1,7 +1,5 @@
 # Quick Batch 桌面工作台实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** 在 `quick_batch` 上交付一个 PySide6 Windows 桌面工作台，完成批次准备、网关能力检查、自动并发提交、整批恢复、导出和资源管理。
 
 **Architecture:** 新增桌面应用层和批次领域层，保留 `batch_image` 的 HTTP provider、请求状态和导出实现。批次快照冻结原图库候选、提示词和请求参数；每次提交运行单独保存模型、透明背景、调度策略和状态。原始返回、恢复稿、对照稿和导出文件分别登记，资源目录只在首次写入时创建。
