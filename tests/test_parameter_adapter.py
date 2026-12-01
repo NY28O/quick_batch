@@ -5,14 +5,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/batch-image
 from batch_image.parameter_adapter import adapt_parameters, parameter_status
 
 class ParameterAdapterTests(unittest.TestCase):
-    def test_openai_2k_wide_maps_to_1536x864_and_omits_defaults(self):
+    def test_openai_2k_wide_maps_to_2048x1152_and_omits_defaults(self):
         gateway = {'id': 'gpt-image-2.6-flare', 'capabilities': {
-            'size': ['1536x864'], 'quality': ['high'], 'n': {'min': 1, 'max': 1},
+            'size': ['2048x1152'], 'quality': ['high'], 'n': {'min': 1, 'max': 1},
             'output_format': ['png'], 'background': ['transparent']}}
         result = adapt_parameters('gpt-image-2.6-flare', {
             'resolution': '2K', 'ratio': '16:9', 'quality': 'high', 'n': 1,
             'background': 'default', 'output_format': 'png'}, gateway)
-        self.assertEqual(result['params']['size'], '1536x864')
+        self.assertEqual(result['params']['size'], '2048x1152')
         self.assertNotIn('background', result['params'])
         self.assertIn('background', result['omitted'])
 
@@ -24,11 +24,11 @@ class ParameterAdapterTests(unittest.TestCase):
         self.assertEqual(result['params']['image_size'], '2048x2048')
         self.assertEqual(result['params']['aspect_ratio'], '1:1')
 
-    def test_undeclared_gateway_field_is_unknown_and_not_sent(self):
+    def test_undeclared_gateway_field_is_unknown_but_kept_for_pilot(self):
         gateway = {'id': 'gpt-image-2.6-flare', 'capabilities': {'quality': ['high']}}
         result = adapt_parameters('gpt-image-2.6-flare', {'quality': 'high', 'output_format': 'png'}, gateway)
         self.assertEqual(result['params']['quality'], 'high')
-        self.assertNotIn('output_format', result['params'])
+        self.assertEqual(result['params']['output_format'], 'png')
         statuses = {row['field']: row['state'] for row in parameter_status('gpt-image-2.6-flare', {'output_format': 'png'}, gateway)}
         self.assertEqual(statuses['output_format'], 'unknown')
 
