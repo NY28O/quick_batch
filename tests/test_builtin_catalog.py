@@ -27,4 +27,19 @@ class BuiltinCatalogTests(unittest.TestCase):
         self.assertEqual(merged['gateway_status'], 'unknown')
         self.assertEqual(merged['model'], 'gpt-image-2.6-flare')
 
+    def test_sources_are_model_or_interface_auditable(self):
+        models = builtin_models()
+        self.assertNotEqual(models['mai-image-2.7']['official_source'], 'https://platform.openai.com/docs/guides/images')
+        for model_id, row in models.items():
+            self.assertTrue(row['official_source'].startswith('https://'))
+            if row['provider'] != 'OpenAI':
+                self.assertNotIn('platform.openai.com/docs/guides/images', row['official_source'])
+
+    def test_empty_or_unrelated_gateway_capabilities_remain_unknown(self):
+        for capabilities in ({'foo': ['bar']}, {'operations': ['chat']}):
+            merged = merge_model_metadata('gpt-image-2.6-flare', {'id': 'gpt-image-2.6-flare', 'capabilities': capabilities})
+            self.assertEqual(merged['gateway_status'], 'unknown')
+
 if __name__ == '__main__': unittest.main()
+
+

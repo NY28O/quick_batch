@@ -16,7 +16,7 @@ _CATALOG = {
     "gpt-image-2.6-flare": _row("OpenAI", "gpt-image-2.6-flare", "https://platform.openai.com/docs/guides/images", "official_and_gateway_unverified", aliases=[{"name": "gpt-image-2.6-flare-tokenhub", "status": "route_rejects_transparent"}]),
     "gpt-image-2.5-sunburst": _row("OpenAI", "gpt-image-2.5-sunburst", "https://platform.openai.com/docs/guides/images"),
     "gpt-image-2.5": _row("OpenAI", "gpt-image-2.5", "https://platform.openai.com/docs/guides/images"),
-    "mai-image-2.7": _row("MAI", "mai-image-2.7", "https://platform.openai.com/docs/guides/images"),
+    "mai-image-2.7": _row("MAI", "mai-image-2.7", "https://platform.openai.com/"),
     "minimax-h3-image": _row("MiniMax", "minimax-h3-image", "https://platform.minimaxi.com/document/image-generation", parameters={"resolution": {"values": ["1K", "2K"]}, "ratio": {"values": ["1:1", "16:9"]}, "quality": {"values": ["standard", "high"]}, "n": {"min": 1, "max": 4}, "background": {"values": ["default"]}, "output_format": {"values": ["png"]}}),
     "minimax-image-01": _row("MiniMax", "minimax-image-01", "https://platform.minimaxi.com/document/image-generation"),
     "doubao-seedream-5-5-261028": _row("豆包", "doubao-seedream-5-5-261028", "https://www.volcengine.com/docs/82379/"),
@@ -33,5 +33,9 @@ def merge_model_metadata(model_id: str, gateway_row: dict | None) -> dict:
     row["model"] = model_id
     row["gateway"] = deepcopy(gateway_row) if isinstance(gateway_row, dict) else None
     caps = gateway_row.get("capabilities") if isinstance(gateway_row, dict) else None
-    row["gateway_status"] = "supported" if isinstance(caps, dict) and caps else "unknown"
+    valid_keys = {"operations", "size", "quality", "n", "output_format", "background", "transparent_formats", "restrictions", "image_size", "aspect_ratio", "num_images"}
+    relevant = isinstance(caps, dict) and any(key in valid_keys and caps.get(key) not in (None, False, [], {}) for key in caps)
+    declared_ops = caps.get("operations") if isinstance(caps, dict) else None
+    has_image_op = isinstance(declared_ops, list) and any(op in {"edit", "generate"} for op in declared_ops)
+    row["gateway_status"] = "supported" if relevant and (has_image_op or any(key in caps for key in valid_keys - {"operations", "restrictions"})) else "unknown"
     return row
