@@ -3,8 +3,8 @@
 from collections import defaultdict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QPointF, Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -35,6 +35,37 @@ def _summary(rows):
     return f"{count} 个文件", _size(sum(row["current_size"] for row in rows))
 
 
+class _ResourceTree(QTreeWidget):
+    def __init__(self):
+        super().__init__()
+        self.setIndentation(30)
+        self.setStyleSheet("QTreeWidget::item { min-height: 26px; }")
+
+    def drawBranches(self, painter, rect, index):
+        if not self.model().hasChildren(index):
+            return
+        expanded = self.isExpanded(index)
+        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        x = rect.left() + self.indentation() / 2 if rtl else rect.right() - self.indentation() / 2
+        y = rect.center().y()
+        if expanded:
+            points = (QPointF(x - 5, y - 3), QPointF(x, y + 2), QPointF(x + 5, y - 3))
+        else:
+            direction = -1 if rtl else 1
+            points = (QPointF(x - 3 * direction, y - 5), QPointF(x + 2 * direction, y),
+                      QPointF(x - 3 * direction, y + 5))
+        pen = QPen(QColor("#e5e5f1"))
+        pen.setWidth(2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(pen)
+            painter.drawPolyline(points)
+        finally:
+            painter.restore()
+
+
 class ResourcePanel(QWidget):
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -62,7 +93,7 @@ class ResourcePanel(QWidget):
         filters.addWidget(self.refresh)
         layout.addLayout(filters)
 
-        self.tree = QTreeWidget()
+        self.tree = _ResourceTree()
         self.tree.setHeaderLabels(["批次 / 运行 / 产物", "状态 / 数量", "占用", "路径"])
         self.tree.setColumnWidth(0, 210)
         self.tree.setColumnWidth(1, 118)

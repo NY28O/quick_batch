@@ -7,7 +7,7 @@ $exe = Get-Item -LiteralPath $ExePath
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('batch-image-smoke-' + [Guid]::NewGuid().ToString('N'))
 $portableExe = Join-Path $scratch $exe.Name
 $reportPath = Join-Path $scratch 'smoke.json'
-$expected = 'prepare,submit,restore,export,resources'
+$expected = 'prepare,submit,restore,resources'
 $launcher = $null
 
 try {
@@ -33,9 +33,9 @@ try {
     }
     $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
     if ($report.platform -cne 'windows' -or $report.pages -isnot [array] -or ($report.pages -join ',') -cne $expected) {
-        throw '启动验证报告未确认 Windows Qt 平台和全部五个页面。'
+        throw '启动验证报告未确认 Windows Qt 平台和全部四个页面。'
     }
-    Write-Output '已在 Windows Qt 平台离线验证工作台的五个页面，程序正常退出。'
+    Write-Output '已在 Windows Qt 平台离线验证工作台的四个页面，程序正常退出。'
 } finally {
     if ($launcher) {
         if (!$launcher.HasExited) {

@@ -52,7 +52,8 @@ def _context(batch_dir, run_id):
         raise ValueError("候选快照与来源运行不一致")
     for task_id, task in tasks.items():
         if (task_id not in candidates
-                or task != _task(candidate, candidates[task_id], run["model"], run["background"])):
+                or task != _task(candidate, candidates[task_id], run["model"], run["background"],
+                                 run.get("run_params"))):
             raise ValueError("任务参数或原图身份与来源运行不一致")
     return batch, run, candidate, tasks
 
@@ -317,7 +318,8 @@ def preview_uncertain_retry(batch_dir, run_id, selected_ids, gateway):
         run = _validate_source_retry(batch_dir, run_id, selected_ids, gateway.endpoint)
         catalog = gateway.discover()
         preview = preview_run(batch_dir, selected_ids, gateway.endpoint, catalog,
-                              run["model"], run["background"], run["scheduler"]["user_limit"])
+                              run["model"], run["background"], run["scheduler"]["user_limit"],
+                              run_params=run.get("run_params"))
     return {**preview, "source_run_id": run_id, "retry_warning": RETRY_WARNING}
 
 
@@ -325,6 +327,7 @@ def validate_retry_launch(batch_dir, source_run_id, preview):
     """由 execute_run 在创建运行前、持有批次锁时调用。"""
     run = _validate_source_retry(batch_dir, source_run_id, preview["selected_ids"], preview["endpoint"])
     if (preview["model"] != run["model"] or preview["background"] != run["background"]
+            or preview.get("run_params") != run.get("run_params")
             or preview["user_limit"] != run["scheduler"]["user_limit"]
             or preview["candidate_sha256"] != run["candidate_sha256"]):
         raise ValueError("重跑设置已变更，请重新预检")

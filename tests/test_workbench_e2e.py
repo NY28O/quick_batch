@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/batch-image
 class WorkbenchJourneyTest(unittest.TestCase):
     def test_frozen_images_can_be_submitted_restored_exported_and_cleaned(self):
         from batch_image.capabilities import Gateway
-        from batch_image.restore_run import compare_run, list_run_images, restore_run
+        from batch_image.manifest import read_json
+        from batch_image.restore_run import compare_run, detect_batch, list_run_images, restore_run
         from batch_image.submission import execute_run, preview_run, run_status
         from batch_image.workbench import create_candidate_snapshot
         from batch_image.workbench_resources import cleanup_resources, copy_artifacts, list_resources
@@ -84,10 +85,20 @@ class WorkbenchJourneyTest(unittest.TestCase):
                 run_folder = batch / 'runs' / run
                 self.assertFalse((run_folder / 'restore').exists())
                 self.assertEqual(len(list_run_images(batch, run)), 2)
+                detected = detect_batch(batch)
+                self.assertEqual({row['detection_status'] for row in detected['rows']}, {'passed', 'anomaly'})
+                self.assertFalse((run_folder / 'restore').exists())
                 restore_run(batch, run)
                 images = list_run_images(batch, run)
                 self.assertEqual(sum(row['diagnostics']['passed'] for row in images), 1)
-                self.assertEqual(sum(bool(row.get('restored_path')) for row in images), 1)
+                alert = next(row for row in images if row['detection_status'] == 'anomaly')
+                self.assertEqual(alert['diagnostics']['method'], 'contain')
+                with Image.open(alert['restored_path']) as recovered:
+                    self.assertEqual(recovered.size, (50, 40))
+                    self.assertEqual(recovered.getpixel((25, 20)), (39, 43, 55, 255))
+                checked = next(row for row in read_json(batch / 'detection-report.json')['rows']
+                               if row['id'] == alert['id'])
+                self.assertEqual(checked['restored_path'], alert['restored_path'])
                 self.assertTrue((run_folder / 'restore-report.json').is_file())
                 self.assertFalse((run_folder / 'compare').exists())
                 compare_run(batch, run, [images[0]['id']])
@@ -100,7 +111,7 @@ class WorkbenchJourneyTest(unittest.TestCase):
                 keep = target / 'personal.png'
                 keep.write_bytes(b'user file')
                 export = copy_artifacts(workspace, picks, target)
-                self.assertEqual(export['copied_images'], 1)
+                self.assertEqual(export['copied_images'], 2)
                 cleaned = cleanup_resources(workspace, [export['files'][0]['id']])
                 self.assertEqual(cleaned['deleted'], [export['files'][0]['id']])
                 self.assertEqual(keep.read_bytes(), b'user file')

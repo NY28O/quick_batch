@@ -27,8 +27,13 @@ def _application():
 
 
 def page_factories():
-    return {"prepare": build_prepare, "submit": build_submit, "restore": build_restore,
-            "export": build_export, "resources": build_resources}
+    return {"prepare": build_prepare, "submit": build_submit, "restore": build_restore_save,
+            "resources": build_resources}
+
+
+def build_restore_save(window, page):
+    build_restore(window, page)
+    build_export(window, page)
 
 
 def smoke_test(report=None, workspace=None):
@@ -64,8 +69,9 @@ def launch(argv=None, *, legacy_batches=(), initial_page="prepare"):
     app = _application()
     window = WorkbenchWindow(args.workspace or _workspace(), page_factories=page_factories(),
                              legacy_batches=legacy_batches)
-    if initial_page != window.current_page:
-        window.set_page(initial_page)
+    target_page = "restore" if initial_page == "export" else initial_page
+    if target_page != window.current_page:
+        window.set_page(target_page)
     window.show()
     return app.exec()
 

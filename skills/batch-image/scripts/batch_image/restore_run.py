@@ -1,16 +1,20 @@
 """按请求记录配对并恢复一次桌面工作台运行中的图片。"""
 
 from collections import defaultdict
+import json
 import os
 from pathlib import Path
 import stat
 
 from .compare import comparison_png
 from .manifest import RESERVED, TASK_ID, canonical, read_json, sha
-from .restore import RestoreDiagnostics, restore_image
+from .restore import RestoreDiagnostics, detect_image, restore_image
 from .runner import write_json
 from .workbench import (_artifact_identity, _checked, _records, _relative, _run_path, _source, batch_operation,
-                        load_candidate_snapshot, load_run_snapshot, record_artifact)
+                        list_workbench_runs, load_candidate_snapshot, load_run_snapshot, record_artifact)
+
+
+_DETECTION_VERSION = 1  # 检测规则或恢复算法变化时递增，旧结果将在下次检测时重算。
 
 
 def _jobs(batch: Path, run_id: str):
@@ -52,15 +56,65 @@ def _report(run):
     return {row["id"]: row for row in document["rows"]}
 
 
-def _registered_identity(path, artifact):
+def _read_restore_report(run, report_errors=None):
+    try:
+        return _report(run)
+    except (OSError, ValueError) as exc:
+        if report_errors is not None:
+            report_errors.append(f"{run.name}：恢复报告无法读取（{exc}）")
+        return {}
+
+
+def _detection_report(batch):
+    try:
+        document = _read_optional_json(batch / "detection-report.json", {})
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(document, dict) or document.get("version") != _DETECTION_VERSION:
+        return {}
+    rows = document.get("rows")
+    if not isinstance(rows, list):
+        return {}
+    return {(row["run_id"], row["id"]): row for row in rows
+            if isinstance(row, dict) and isinstance(row.get("run_id"), str)
+            and isinstance(row.get("id"), str) and isinstance(row.get("diagnostics"), dict)}
+
+
+def _write_detection_report(batch, rows):
+    write_json(_checked(batch / "detection-report.json", missing_ok=True),
+               {"version": _DETECTION_VERSION, "rows": list(rows.values())})
+
+
+def _with_detection(row, report, *, raw_records=None):
+    stored = report.get((row["run_id"], row["id"]))
+    if row["status"] == "missing":
+        status, diagnostics = "missing", row["diagnostics"]
+    elif not stored or stored.get("status") not in ("passed", "anomaly"):
+        status, diagnostics = "pending", None
+    elif (stored["status"] == "passed" and raw_records is not None
+          and _file_identity(Path(row["raw_path"])) != stored.get(
+              "raw_identity", raw_records[row["id"]]["identity"])):
+        status, diagnostics = "pending", None
+    else:
+        status, diagnostics = stored["status"], stored["diagnostics"]
+    return {**row, "detection_status": status, "detection_diagnostics": diagnostics}
+
+
+def _file_identity(path):
     try:
         info = _checked(path).stat()
     except (OSError, ValueError):
-        return False
-    return stat.S_ISREG(info.st_mode) and artifact["identity"] == {
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return {
         "dev": info.st_dev, "ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns,
         "ctime_ns": info.st_ctime_ns, "links": info.st_nlink,
     }
+
+
+def _registered_identity(path, artifact):
+    return _file_identity(path) == artifact["identity"]
 
 
 def _failure(row, message, status="anomaly"):
@@ -84,7 +138,8 @@ def _rows(batch, run_id, jobs, records, report):
     for task in jobs:
         key = task["id"]
         label = Path(task["path"]).name
-        base = {"task_id": key, "source_name": label, "restored_path": None, "diagnostics": None}
+        base = {"run_id": run_id, "task_id": key, "source_name": label, "restored_path": None,
+                "diagnostics": None}
         if not by_task[key]:
             rows.append(_failure({**base, "id": f"missing:{key}", "selected": False, "raw_path": None},
                                  "没有登记的模型回图", "missing"))
@@ -115,7 +170,11 @@ def list_run_images(batch_dir: Path, run_id: str) -> list[dict]:
     """列出本次运行的所有回图和缺项，不创建目录。"""
     batch = _checked(batch_dir)
     _, jobs = _jobs(batch, run_id)
-    return _rows(batch, run_id, jobs, _records(batch), _report(_run_path(batch, run_id)))
+    detected = _detection_report(batch)
+    records = _records(batch)
+    raw_records = {row["id"]: row for row in records if row["kind"] == "raw"}
+    return [_with_detection(row, detected, raw_records=raw_records)
+            for row in _rows(batch, run_id, jobs, records, _read_restore_report(_run_path(batch, run_id)))]
 
 
 def _select(rows, selected_ids):
@@ -155,6 +214,82 @@ def _verified_raw(run, row, artifact):
     if sha(payload) != artifact["sha256"]:
         raise ValueError("模型回图与请求记录中的校验值不一致")
     return payload
+
+
+def detect_batch(batch_dir: Path, stop_event=None) -> dict:
+    """检测当前批次各次运行的回图，只保存去重的检测报告。"""
+    batch = _checked(batch_dir)
+    with batch_operation(batch):
+        previous = _detection_report(batch)
+        records = _records(batch)
+        artifacts = {row["id"]: row for row in records}
+        done, report, reused, errors = [], {}, 0, []
+
+        def stopped():
+            return stop_event is not None and stop_event.is_set()
+
+        run_ids = dict.fromkeys(snapshot["run_id"] for snapshot in list_workbench_runs(batch))
+        # 运行快照损坏时，正常的运行列表会略过它；有登记回图的运行仍需报告错误。
+        for record in records:
+            run_id = record.get("source", {}).get("run_id")
+            if record.get("kind") == "raw" and isinstance(run_id, str):
+                run_ids.setdefault(run_id)
+        for run_id in run_ids:
+            if stopped():
+                break
+            try:
+                run = _run_path(batch, run_id)
+                root, jobs = _jobs(batch, run_id)
+                rows = _rows(batch, run_id, jobs, records, _read_restore_report(run, errors))
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                errors.append(f"{run_id}：无法检测运行（{exc}）")
+                report.update((key, row) for key, row in previous.items() if key[0] == run_id)
+                continue
+            tasks = {task["id"]: task for task in jobs}
+            for row in rows:
+                if stopped():
+                    break
+                # 未收到的回图由运行列表展示，报告只登记实际曾存在的回图。
+                if row["raw_path"] is None:
+                    continue
+                key = run_id, row["id"]
+                inputs = None
+                raw_identity = None
+                if not row["selected"]:
+                    outcome, diagnostics = "missing", row["diagnostics"]
+                else:
+                    try:
+                        task, artifact = tasks[row["task_id"]], artifacts[row["id"]]
+                        source = _verified_source(root, task)
+                        raw_path = Path(row["raw_path"])
+                        raw_identity = _file_identity(raw_path)
+                        raw = _verified_raw(run, row, artifact)
+                        if raw_identity is None or _file_identity(raw_path) != raw_identity:
+                            raise ValueError("检测期间模型回图文件已变化")
+                        inputs = {"source_sha256": task["sha256"], "raw_sha256": artifact["sha256"]}
+                        cached = previous.get(key)
+                        if (cached and cached.get("inputs") == inputs
+                                and cached.get("status") in ("passed", "anomaly")):
+                            outcome, diagnostics = cached["status"], cached["diagnostics"]
+                            reused += 1
+                        else:
+                            result = detect_image(source, raw)
+                            outcome = "passed" if result.passed else "anomaly"
+                            diagnostics = result.as_dict()
+                    except (OSError, ValueError) as exc:
+                        outcome = "anomaly"
+                        diagnostics = RestoreDiagnostics(issues=(str(exc),)).as_dict()
+                report[key] = {name: row[name] for name in
+                               ("run_id", "id", "task_id", "source_name", "raw_path", "restored_path")}
+                report[key].update(inputs=inputs, status=outcome, diagnostics=json.loads(canonical(diagnostics)))
+                if outcome == "passed":
+                    report[key]["raw_identity"] = raw_identity
+                done.append(_with_detection(row, report))
+        if stopped():
+            report = {**previous, **report}
+        if canonical(list(report.values())) != canonical(list(previous.values())):
+            _write_detection_report(batch, report)
+        return {"rows": done, "reused": reused, "errors": errors}
 
 
 def _tracked_file(batch, run, row, payload, kind, records, *, dark=False):
@@ -241,6 +376,15 @@ def restore_run(batch_dir: Path, run_id: str, selected_ids=None, stop_event=None
         if any(row["selected"] for row in done):
             write_json(_checked(run / "restore-report.json", missing_ok=True),
                        {"run_id": run_id, "rows": list(report.values())})
+            detected = _detection_report(batch)
+            changed = False
+            for row in done:
+                entry = detected.get((run_id, row["id"]))
+                if entry and entry.get("restored_path") != row["restored_path"]:
+                    entry["restored_path"] = row["restored_path"]
+                    changed = True
+            if changed:
+                _write_detection_report(batch, detected)
         return done
 
 

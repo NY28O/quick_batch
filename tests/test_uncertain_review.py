@@ -192,6 +192,24 @@ class UncertainReviewTest(unittest.TestCase):
             preview_uncertain_retry(self.batch_dir, self.run.run_id, ["one"], self.gateway)
         self.assertEqual(self.gateway.reads, 1)
 
+    def test_manual_retry_uses_confirmed_submission_overrides(self):
+        from batch_image.submission import execute_run, preview_run
+
+        settings = {"size": "1536x1024", "quality": "high", "n": 1}
+        preview = preview_run(self.batch_dir, ["two"], self.gateway.endpoint, self.gateway.catalog,
+                              "model", "default", 2, run_params=settings)
+        with patch("batch_image.provider.send", return_value=Response(200, b"{}", None, None)) as sent:
+            result = execute_run(self.batch_dir, preview, self.gateway)
+            retry = preview_uncertain_retry(self.batch_dir, result["run_id"], ["two"], self.gateway)
+            self.assertEqual(retry["expected_images"], 1)
+            child = execute_uncertain_retry(self.batch_dir, retry, self.gateway)
+        self.assertEqual(sent.call_count, 2)
+        for call in sent.call_args_list:
+            body = call.args[2][1]
+            self.assertIn(b'name="size"\r\n\r\n1536x1024\r\n', body)
+            self.assertIn(b'name="n"\r\n\r\n1\r\n', body)
+        self.assertEqual(load_run_snapshot(self.batch_dir, child["run_id"])["run_params"], settings)
+
     def test_manual_retry_rechecks_gateway_and_cancellation_makes_no_child(self):
         self.state("one", reason="no_confirmed_response")
         first = preview_uncertain_retry(self.batch_dir, self.run.run_id, ["one"], self.gateway)

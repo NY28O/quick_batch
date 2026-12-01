@@ -51,7 +51,7 @@ jobs:
         run: >-
           python -B -m PyInstaller --noconfirm --onefile --windowed --noupx
           --name BatchImageExport --distpath dist skills/batch-image/scripts/export_ui.pyw
-      - name: 离线验证 EXE 的五个页面
+      - name: 离线验证 EXE 的四个页面
         run: ./scripts/smoke-export-ui.ps1 -ExePath ./dist/BatchImageExport.exe
       - name: 生成校验文件
         run: |

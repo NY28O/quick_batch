@@ -48,12 +48,12 @@ class ExportGalleryTests(unittest.TestCase):
                 batch.set(task, 'done', outputs=[{'path': relative, 'sha256': hashlib.sha256(source.read_bytes()).hexdigest()}])
                 self.sources.append(source)
             paths.append(path)
-        self.window = WorkbenchWindow(self.root / 'workspace', page_factories={'export': build_export},
+        self.window = WorkbenchWindow(self.root / 'workspace', page_factories={'restore': build_export},
                                       legacy_batches=paths)
         self.addCleanup(self.close_window)
         self.window.resize(840, 600)
         self.window.show()
-        self.window.set_page('export')
+        self.window.set_page('restore')
         self.wait_until(lambda: self.widget('exportBatches') and self.widget('exportBatches').count() >= 2,
                         '旧批次未加载到左侧目录')
 
@@ -136,3 +136,73 @@ class ExportGalleryTests(unittest.TestCase):
         self.assertEqual(len(list(target.glob('*.png'))), 1)
         self.assertFalse((target / 'index.html').exists())
         self.assertTrue(all(path.is_file() for path in self.sources))
+
+    def test_save_defaults_to_current_batch_restores_and_keeps_cross_batch_picks(self):
+        from batch_image.workbench import create_candidate_snapshot, create_run_snapshot, record_artifact
+        from workbench_export import build_export
+        from workbench_ui import WorkbenchWindow
+
+        self.window.close()
+        self.wait_until(lambda: not self.window.isVisible(), '旧批次测试窗口未关闭')
+        workspace = self.root / 'workspace'
+        library = self.root / 'library'
+        library.mkdir()
+        Image.new('RGBA', (10, 10), 'red').save(library / 'a.png')
+        paths = [workspace / 'batches' / name for name in ('当前批次样本', '另一个批次样本')]
+        for batch, color in zip(paths, ('red', 'blue')):
+            create_candidate_snapshot(library, [{'id': 'a', 'path': 'a.png'}], {'prompt': 'test'}, batch)
+            run = create_run_snapshot(batch, ['a'], 'image', 'auto', {})['run_id']
+            for kind in ('raw', 'restore'):
+                target = batch / 'runs' / run / kind / '001.png'
+                target.parent.mkdir()
+                Image.new('RGBA', (10, 10), color).save(target)
+                record_artifact(batch, kind, target, {'run_id': run, 'task_id': 'a'})
+
+        self.window = WorkbenchWindow(workspace, page_factories={'restore': build_export})
+        self.window.show()
+        self.window.set_page('restore')
+        page = self.window.pages['restore']
+        self.assertTrue(callable(getattr(page, 'set_save_batch', None)))
+        page.set_save_batch(paths[0])
+        self.wait_until(lambda: len(self.cards()) == 1, '当前批次没有显示恢复稿')
+        kinds, scope = self.widget('exportKind'), self.widget('saveScope')
+        self.assertEqual(kinds.currentData(), 'restore')
+        self.assertEqual(scope.currentData(), 'current')
+        self.assertEqual(self.widget('exportBatches').count(), 1)
+        self.assertIn('当前批次样本', self.widget('exportBatches').currentItem().text())
+        self.cards()[0].click()
+
+        scope.setCurrentIndex(scope.findData('all'))
+        self.wait_until(lambda: scope.isEnabled(), '全部批次列表未完成刷新')
+        self.choose_batch('另一个批次样本')
+        self.cards()[0].click()
+        self.assertEqual(self.widget('exportPickedCount').text(), '已选 2 张')
+
+        page.set_save_batch(paths[1])
+        self.wait_until(lambda: self.widget('exportBatches').count() == 1 and scope.isEnabled(),
+                        '另保存没有跟随新的当前批次')
+        self.assertIn('另一个批次样本', self.widget('exportBatches').currentItem().text())
+        self.assertTrue(self.cards()[0].isChecked())
+        target = self.root / '只保存当前批次'
+        target.mkdir()
+        with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(target)):
+            self.widget('exportDirectory').click()
+        self.widget('exportOverview').setChecked(False)
+        with patch.object(QMessageBox, 'exec', return_value=0):
+            self.widget('exportGo').click()
+            self.wait_until(scope.isEnabled, '当前批次另保存未完成')
+        saved = list(target.glob('*.png'))
+        self.assertEqual(len(saved), 1)
+        with Image.open(saved[0]) as result:
+            self.assertEqual(result.getpixel((0, 0)), (0, 0, 255, 255))
+        self.assertEqual(self.widget('exportPickedCount').text(), '已选 1 张')
+        self.assertEqual(self.widget('exportReview').topLevelItemCount(), 1)
+        page.refresh_save()
+        self.wait_until(lambda: self.widget('exportRefresh').isEnabled(), '另保存列表未完成刷新')
+        self.assertEqual(self.widget('exportPickedCount').text(), '已选 1 张')
+        self.widget('exportClear').click()
+        self.assertEqual(self.widget('exportPickedCount').text(), '已选 0 张')
+        scope.setCurrentIndex(scope.findData('all'))
+        self.wait_until(lambda: scope.isEnabled(), '全部批次列表未完成刷新')
+        self.assertEqual(self.widget('exportPickedCount').text(), '已选 1 张')
+        self.assertIn('当前批次样本', self.widget('exportReview').topLevelItem(0).text(0))

@@ -3,6 +3,7 @@ import sys
 import tempfile
 from threading import Event
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -85,6 +86,125 @@ class RestoreRunTests(unittest.TestCase):
         self.assertIn("原图", " ".join(rows["two"]["diagnostics"]["issues"]))
         self.assertFalse((self.run / "restore").exists())
         self.assertFalse((self.run / "compare").exists())
+
+    def test_detects_all_runs_once_and_never_generates_recovery_artifacts(self):
+        first, = self._raws("one", "#f00")
+        first_run = self.run
+        self.run_id = create_run_snapshot(self.batch, ["two"], "example", "transparent", {})["run_id"]
+        self.run = self.batch / "runs" / self.run_id
+        (self.run / "requests").mkdir()
+        second, = self._raws("two", "#0f0")
+        from batch_image.restore_run import detect_batch, detect_image
+
+        with patch("batch_image.restore._png_bytes", side_effect=AssertionError("检测不能编码恢复稿")), \
+                patch("batch_image.restore_run.detect_image", wraps=detect_image) as inspect:
+            result = detect_batch(self.batch)
+            repeated = detect_batch(self.batch)
+
+        rows = result["rows"]
+        checked = {row["id"]: row for row in rows}
+        self.assertEqual(set(checked), {first["id"], second["id"]})
+        self.assertEqual({row["detection_status"] for row in checked.values()}, {"passed"})
+        self.assertEqual({row["run_id"] for row in checked.values()}, {first_run.name, self.run_id})
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(repeated["rows"], rows)
+        self.assertEqual(result["reused"], 0)
+        self.assertEqual(repeated["reused"], 2)
+        self.assertEqual(len(read_json(self.batch / "detection-report.json")["rows"]), len(rows))
+        for run in (first_run, self.run):
+            self.assertFalse((run / "restore").exists())
+            self.assertFalse((run / "compare").exists())
+            self.assertFalse((run / "restore-report.json").exists())
+            self.assertEqual(list_run_images(self.batch, run.name)[0]["detection_status"], "passed")
+        self.assertEqual({row["kind"] for row in read_json(self.batch / "resources.json")}, {"raw"})
+
+    def test_detection_updates_changed_input_and_keeps_the_restoration_result_separate(self):
+        raw, = self._raws("one", "#f00")
+        from batch_image.restore_run import detect_batch
+
+        first, = restore_run(self.batch, self.run_id, [raw["id"]])
+        initially = detect_batch(self.batch)["rows"][0]
+        self.assertEqual(initially["detection_status"], "passed")
+        self.assertEqual(initially["restored_path"], first["restored_path"])
+
+        self._png(self.library / "one.png", "#aaa", (3, 3, 13, 13))
+        changed = detect_batch(self.batch)["rows"][0]
+
+        self.assertEqual(changed["detection_status"], "anomaly")
+        self.assertIn("原图", " ".join(changed["detection_diagnostics"]["issues"]))
+        self.assertEqual(changed["status"], "passed")
+        self.assertEqual(changed["restored_path"], first["restored_path"])
+        self.assertEqual(len(read_json(self.batch / "detection-report.json")["rows"]), 1)
+
+    def test_listing_retires_stale_pass_and_keeps_detected_anomaly(self):
+        self._raws("one", "#f00")
+        from batch_image.restore_run import detect_batch
+
+        self.assertEqual(detect_batch(self.batch)["rows"][0]["detection_status"], "passed")
+        path = self.run / "raw" / "one" / "001.png"
+        original = path.read_bytes()
+        path.write_bytes(b"changed image")
+
+        row = list_run_images(self.batch, self.run_id)[0]
+        self.assertEqual(row["detection_status"], "pending")
+        self.assertIsNone(row["detection_diagnostics"])
+        self.assertTrue(row["selected"])
+
+        changed = detect_batch(self.batch)["rows"][0]
+        row = list_run_images(self.batch, self.run_id)[0]
+        self.assertEqual(row["detection_status"], "anomaly")
+        self.assertIn("校验值", " ".join(row["detection_diagnostics"]["issues"]))
+        self.assertEqual(row["detection_diagnostics"], changed["detection_diagnostics"])
+
+        path.write_bytes(original)
+        self.assertEqual(detect_batch(self.batch)["rows"][0]["detection_status"], "passed")
+        self.assertEqual(list_run_images(self.batch, self.run_id)[0]["detection_status"], "passed")
+
+    def test_cancelling_detection_creates_no_report(self):
+        self._raws("one", "#f00")
+        from batch_image.restore_run import detect_batch
+
+        stopped = Event()
+        stopped.set()
+
+        self.assertEqual(detect_batch(self.batch, stopped)["rows"], [])
+        self.assertFalse((self.batch / "detection-report.json").exists())
+
+    def test_one_invalid_run_snapshot_does_not_stop_detection_of_other_runs(self):
+        bad, = self._raws("one", "#f00")
+        bad_run = self.run
+        self.run_id = create_run_snapshot(self.batch, ["two"], "example", "transparent", {})["run_id"]
+        self.run = self.batch / "runs" / self.run_id
+        (self.run / "requests").mkdir()
+        good, = self._raws("two", "#0f0")
+        from batch_image.restore_run import detect_batch
+
+        detect_batch(self.batch)
+        broken = bad_run / "run.json"
+        broken.write_bytes(b"broken snapshot")
+        detected = detect_batch(self.batch)
+
+        self.assertEqual([row["id"] for row in detected["rows"]], [good["id"]])
+        self.assertEqual(detected["rows"][0]["detection_status"], "passed")
+        self.assertEqual(len(detected["errors"]), 1)
+        self.assertIn(bad_run.name, detected["errors"][0])
+        self.assertEqual(broken.read_bytes(), b"broken snapshot")
+        self.assertEqual({row["id"] for row in read_json(self.batch / "detection-report.json")["rows"]},
+                         {good["id"], bad["id"]})
+
+    def test_corrupt_restore_report_does_not_prevent_detection_of_its_run(self):
+        raw, = self._raws("one", "#f00")
+        report_path = self.run / "restore-report.json"
+        report_path.write_bytes(b"broken report")
+        from batch_image.restore_run import detect_batch
+
+        result = detect_batch(self.batch)
+
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertEqual(result["rows"][0]["id"], raw["id"])
+        self.assertEqual(result["rows"][0]["detection_status"], "passed")
+        self.assertEqual(list_run_images(self.batch, self.run_id)[0]["detection_status"], "passed")
+        self.assertEqual(report_path.read_bytes(), b"broken report")
 
     def test_generates_comparison_only_for_explicit_rows_including_missing_restoration(self):
         a, b = self._raws("one", "#f00", "#0f0")

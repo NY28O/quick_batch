@@ -186,6 +186,33 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "请安装桌面依赖")
 class ResourcePageTest(ResourceFixture):
+    def test_resource_branch_toggles_from_wider_indicator_zone(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from workbench_resource_ui import build_resources
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        self.artifact("raw")
+        window = WorkbenchWindow(self.workspace, page_factories={"resources": build_resources})
+        self.addCleanup(window.close)
+        window.set_page("resources")
+        window.show()
+        tree = window.pages["resources"].resource_panel.tree
+        for _ in range(150):
+            app.processEvents()
+            if tree.topLevelItemCount():
+                break
+            time.sleep(0.020)
+        self.assertEqual(tree.topLevelItemCount(), 1)
+        batch = tree.topLevelItem(0)
+        self.assertTrue(batch.isExpanded())
+        at = QPoint(23, tree.visualItemRect(batch).center().y())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=at)
+        self.assertFalse(batch.isExpanded())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=at)
+        self.assertTrue(batch.isExpanded())
+
     def test_category_cleanup_requires_confirmation_and_refreshes(self):
         from unittest.mock import patch
         from PySide6.QtWidgets import QDialog

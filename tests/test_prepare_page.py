@@ -124,6 +124,7 @@ class PreparePageTest(PrepareFixture):
                          [("7-01.png", "批量提示词"), ("花瓶.png", "花瓶的逐图提示词")])
 
     def test_applies_preset_and_saves_copy_then_updates_original(self):
+        from PySide6.QtWidgets import QLabel
         from workbench_prepare import PreparePanel, build_prepare
         from workbench_ui import WorkbenchWindow
 
@@ -137,8 +138,8 @@ class PreparePageTest(PrepareFixture):
         self.wait_until(lambda: panel.presets.findText("原预设") >= 0)
         panel.presets.setCurrentIndex(panel.presets.findText("原预设"))
         self.assertEqual(panel.prompt.toPlainText(), "初始提示词")
-        self.assertEqual(panel.quality.currentText(), "custom")
-        self.assertEqual(panel.amount.value(), 3)
+        labels = {label.text() for label in panel.findChildren(QLabel)}
+        self.assertTrue(labels.isdisjoint({"输出尺寸", "输出质量", "输出格式", "每图输出数"}))
         panel.prompt.setPlainText("副本提示词")
         with patch("workbench_prepare.QInputDialog.getText", return_value=("副本", True)):
             panel.save_as.click()
@@ -150,6 +151,8 @@ class PreparePageTest(PrepareFixture):
         self.assertEqual({row["name"]: row["prompt"] for row in list_presets(self.workspace)
                           if row["name"] != "温暖家居"},
                          {"原预设": "更新提示词", "副本": "副本提示词"})
+        self.assertEqual(next(row["params"] for row in list_presets(self.workspace) if row["name"] == "原预设"),
+                         {"quality": "custom", "n": 3})
 
     def test_warm_home_freezes_generated_defaults_and_manual_per_image_override(self):
         from PySide6.QtTest import QSignalSpy

@@ -16,7 +16,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 from PIL import Image
 
 from . import provider
-from .manifest import canonical
+from .manifest import canonical, valid_int
 
 
 @dataclass(frozen=True)
@@ -33,9 +33,14 @@ def _json(body: bytes):
         raise ValueError("网关返回的 JSON 无效") from exc
 
 
-def _image_operations(row):
+def _operation_match(row, name):
     capabilities = row.get("capabilities")
-    return capabilities.get("operations") if isinstance(capabilities, dict) else None
+    return _match(capabilities.get("operations"), name) if isinstance(capabilities, dict) else None
+
+
+def supports_operation(catalog: Catalog, model: str, name: str) -> bool | None:
+    row = catalog.models.get(model)
+    return _operation_match(row, name) if row is not None else False
 
 
 def _model_rows(payload, *, include_non_image=False):
@@ -49,10 +54,7 @@ def _model_rows(payload, *, include_non_image=False):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
             continue
         model_id = row["id"]
-        operations = _image_operations(row)
-        if not include_non_image and isinstance(operations, list) and not any(
-            name in operations for name in ("edit", "generate")
-        ):
+        if not include_non_image and all(_operation_match(row, name) is False for name in ("edit", "generate")):
             continue
         models.setdefault(model_id, row)
     return models
@@ -136,9 +138,8 @@ def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, di
             if not _CODEX_MODEL_ID.fullmatch(model_id):
                 continue
             row = advertised.get(model_id, {})
-            operations = _image_operations(row)
-            image_model = (any(name in operations for name in ("edit", "generate"))
-                           if isinstance(operations, list) else _CODEX_IMAGE_FAMILY.match(model_id))
+            matches = [_operation_match(row, name) for name in ("edit", "generate")]
+            image_model = True in matches or (None in matches and _CODEX_IMAGE_FAMILY.match(model_id))
             if image_model:
                 models.setdefault(model_id, row or {"id": model_id})
     return models
@@ -214,17 +215,44 @@ class Gateway:
         return result
 
 
-def _match(cap, value):
-    if isinstance(cap, list):
-        return value in cap
+PARAMETER_FIELDS = ("size", "quality", "output_format", "n")
+
+
+def _declared_values(cap):
     if isinstance(cap, dict):
-        values = cap.get("values", cap.get("enum"))
-        if isinstance(values, list):
-            return value in values
+        cap = cap.get("values", cap.get("enum"))
+    return cap if isinstance(cap, list) else None
+
+
+def _match(cap, value):
+    values = _declared_values(cap)
+    if values is not None:
+        return value in values
+    if isinstance(cap, bool):
+        return cap
+    if isinstance(cap, dict):
         low, high = cap.get("min"), cap.get("max")
         if all(bound is None or type(bound) in (int, float) for bound in (low, high)) and (low is not None or high is not None):
             return type(value) in (int, float) and (low is None or value >= low) and (high is None or value <= high)
     return None
+
+
+def _jpeg(value):
+    return isinstance(value, str) and value.lower() in {"jpg", "jpeg", "image/jpeg"}
+
+
+def _formats_with_alpha(capabilities):
+    def declared(name):
+        value = capabilities.get(name)
+        choices = _declared_values(value)
+        if choices is not None:
+            return [v for v in choices if isinstance(v, str) and v.strip()]
+        return [] if value is False else None
+
+    normal, transparent = declared("output_format"), declared("transparent_formats")
+    if transparent is not None:
+        normal = [v for v in transparent if normal is None or v in normal]
+    return None if normal is None else [v for v in normal if not _jpeg(v)]
 
 
 def check_parameters(catalog: Catalog, model: str, operation: str, params: dict) -> list[dict]:
@@ -232,15 +260,20 @@ def check_parameters(catalog: Catalog, model: str, operation: str, params: dict)
     cap = catalog.models.get(model)
     if cap is None:
         return [{"field": field, "state": "conflict", "reason": "model_missing"} for field in fields]
+    effective = {"n": 1, **params}
     capabilities = cap.get("capabilities")
     if not isinstance(capabilities, dict):
-        return [{"field": field, "state": "unknown", "reason": "gateway_undeclared"} for field in fields]
+        current = {**effective, "operation": operation, "transparent_format": effective.get("output_format")}
+        rows = [{"field": field, "value": current.get(field), "state": "unknown",
+                 "reason": "gateway_undeclared"} for field in fields]
+        if params.get("background") == "transparent" and _jpeg(params.get("output_format")):
+            rows[-2].update(state="conflict", reason="jpeg_has_no_alpha")
+        return rows
     def row(field, value, declaration, *, check=True):
         match = _match(declaration, value) if check else None
         return {"field": field, "value": value, "declared": declaration,
                 "state": "supported" if match is True else "conflict" if match is False else "unknown"}
 
-    effective = {"n": 1, **params}
     rows = [row("operation", operation, capabilities.get("operations"))]
     for field in ("size", "quality", "n", "output_format", "background"):
         rows.append(row(field, effective.get(field), capabilities.get(field), check=field in effective))
@@ -248,7 +281,14 @@ def check_parameters(catalog: Catalog, model: str, operation: str, params: dict)
     formats = capabilities.get("transparent_formats")
     if transparent:
         value = params.get("output_format")
-        rows.append(row("transparent_format", value, formats, check=value is not None))
+        if _jpeg(value):
+            rows.append({"field": "transparent_format", "state": "conflict", "value": value,
+                         "reason": "jpeg_has_no_alpha"})
+        elif _formats_with_alpha(capabilities) == []:
+            rows.append({"field": "transparent_format", "state": "conflict", "value": value,
+                         "reason": "no_compatible_transparent_format"})
+        else:
+            rows.append(row("transparent_format", value, formats, check=value is not None))
     else:
         rows.append({"field": "transparent_format", "state": "supported", "reason": "not_requested",
                      "declared": formats, "value": params.get("output_format")})
@@ -265,6 +305,59 @@ def check_parameters(catalog: Catalog, model: str, operation: str, params: dict)
     rows.append({"field": "restriction", "declared": restrictions,
                  "state": "conflict" if conflict else "supported" if isinstance(restrictions, list) else "unknown"})
     return rows
+
+
+def parameter_options(catalog: Catalog, model: str, params: dict | None = None) -> dict:
+    """返回提交页面可展示的模型参数选项；未声明能力使用 None。"""
+    params = params or {}
+    cap = catalog.models.get(model, {}).get("capabilities")
+    if not isinstance(cap, dict):
+        return {field: None for field in (*PARAMETER_FIELDS, "background")}
+
+    def values(field):
+        declared = cap.get(field)
+        choices = _declared_values(declared)
+        if choices is not None:
+            if field == "n":
+                return [v for v in choices if valid_int(v, 1, 10)]
+            return [v for v in choices if isinstance(v, str) and v.strip()]
+        if declared is False:
+            return []
+        if declared is True and field == "background":
+            return ["transparent"]
+        if isinstance(declared, dict):
+            low, high = declared.get("min"), declared.get("max")
+            if (field == "n" and (low is not None or high is not None)
+                    and all(v is None or type(v) is int for v in (low, high))):
+                return [v for v in range(1, 11) if _match(declared, v)]
+        return None
+
+    result = {field: values(field) for field in PARAMETER_FIELDS}
+    background = values("background")
+    formats = _formats_with_alpha(cap)
+    if params.get("background") == "transparent":
+        if formats is not None:
+            result["output_format"] = formats
+    result["background"] = ([] if formats == [] else
+                            None if background is None else [v for v in background if v == "transparent"])
+    restrictions = cap.get("restrictions")
+    if isinstance(restrictions, list):
+        def allowed(field, value):
+            effective = {"n": 1, **params, field: value}
+            for restriction in restrictions:
+                if not isinstance(restriction, dict):
+                    continue
+                when, allow = restriction.get("when"), restriction.get("allow")
+                if (isinstance(when, dict) and isinstance(allow, dict)
+                        and all(effective.get(key) == expected for key, expected in when.items())
+                        and _match(allow.get(field), value) is False):
+                    return False
+            return True
+
+        for field, choices in result.items():
+            if choices is not None:
+                result[field] = list(dict.fromkeys(v for v in choices if allowed(field, v)))
+    return result
 
 
 def _probe_key(endpoint, task):

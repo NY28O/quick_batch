@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from . import runner
-from .capabilities import check_parameters, load_probe, save_probe
+from .capabilities import PARAMETER_FIELDS, check_parameters, load_probe, save_probe
 from .manifest import MAX_CONCURRENCY, canonical, read_json, sha, valid_int
 from .provider import validate_endpoint
 from .workbench import (_checked, _run_path, _selected, _verify, batch_operation,
@@ -16,8 +16,25 @@ from .workbench import (_checked, _run_path, _selected, _verify, batch_operation
 _BACKGROUNDS = {"default", "transparent"}
 
 
-def _task(candidate, item, model, background):
-    params = {**item["params"], "model": model, "prompt": item["prompt"]}
+def _run_parameters(value):
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value).difference(PARAMETER_FIELDS)
+            or any(not (item is None or (valid_int(item, 1, 10) if key == "n"
+                                         else isinstance(item, str) and item.strip()))
+                   for key, item in value.items())):
+        raise ValueError("运行参数无效：请重新设置尺寸、质量、格式和输出数量")
+    return dict(value)
+
+
+def _task(candidate, item, model, background, run_params=None):
+    params = dict(item["params"])
+    for key, value in (run_params or {}).items():
+        if value is None:
+            params.pop(key, None)
+        else:
+            params[key] = value
+    params.update(model=model, prompt=item["prompt"])
     if background == "transparent":
         params["background"] = "transparent"
     return {"id": item["id"], "operation": "edit", "params": params,
@@ -37,19 +54,25 @@ def _capability_rows(catalog, tasks):
             check_parameters(catalog, task["params"]["model"], task["operation"], task["params"])]
 
 
-def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit):
+def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit, *, run_params=None):
     endpoint = validate_endpoint(endpoint)
     _choices(model, background, user_limit)
     batch_dir = _checked(Path(batch_dir))
     candidate = load_candidate_snapshot(batch_dir)
-    tasks = [_task(candidate, item, model, background) for item in _selected(candidate, ids)]
+    run_params = _run_parameters(run_params)
+    tasks = [_task(candidate, item, model, background, run_params) for item in _selected(candidate, ids)]
     counts = [task["params"].get("n", 1) for task in tasks]
     if not all(valid_int(count, 1, 10) for count in counts):
         raise ValueError("每个任务的输出数量 n 必须为 1–10")
     rows = _capability_rows(catalog, tasks)
     limit = min(user_limit, catalog.max_concurrency or MAX_CONCURRENCY)
+    effective = {}
+    for task in tasks:
+        values = {"n": 1, **{key: value for key, value in task["params"].items() if key in PARAMETER_FIELDS}}
+        effective.setdefault(canonical(values), values)
     return {"batch_dir": str(batch_dir), "candidate_sha256": sha(canonical(candidate)),
             "selected_ids": list(ids), "endpoint": endpoint, "model": model, "background": background,
+            "run_params": run_params, "effective_parameters": list(effective.values()),
             "user_limit": user_limit, "gateway_limit": catalog.max_concurrency, "max_concurrency": limit,
             "initial_concurrency": min(2, limit), "task_count": len(tasks), "expected_images": sum(counts),
             "checks": rows, "conflicts": [row for row in rows if row["state"] == "conflict"],
@@ -57,7 +80,7 @@ def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit
             "probed_ids": [task["id"] for task in tasks if load_probe(batch_dir, endpoint, task) is not None]}
 
 
-def probe_task(batch_dir, task_id, gateway, catalog, model, background):
+def probe_task(batch_dir, task_id, gateway, catalog, model, background, *, run_params=None):
     batch_dir = _checked(Path(batch_dir))
     _choices(model, background, 1)
     with batch_operation(batch_dir):
@@ -65,7 +88,7 @@ def probe_task(batch_dir, task_id, gateway, catalog, model, background):
             catalog = gateway.discover()
         candidate = load_candidate_snapshot(batch_dir)
         row, = _verify(candidate, [task_id])
-        task = _task(candidate, row, model, background)
+        task = _task(candidate, row, model, background, _run_parameters(run_params))
         if any(check["state"] == "conflict" for check in _capability_rows(catalog, [task])):
             raise ValueError("试跑参数与网关能力冲突")
         if not valid_int(task["params"].get("n", 1), 1, 10):
@@ -144,16 +167,17 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, 
             scheduler["source_run_id"] = source_run_id
         catalog = gateway.discover()
         refreshed = preview_run(batch_dir, preview["selected_ids"], gateway.endpoint, catalog,
-                                preview["model"], preview["background"], preview["user_limit"])
+                                preview["model"], preview["background"], preview["user_limit"],
+                                run_params=preview.get("run_params"))
         if refreshed != preview:
             raise ValueError("网关能力或提交设置已变更，请重新预检")
         if stop_event is not None and stop_event.is_set():
             return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
         run = create_run_snapshot(batch_dir, preview["selected_ids"], preview["model"], preview["background"],
-                                  scheduler)
+                                  scheduler, run_params=refreshed["run_params"])
         batch = WorkbenchRun(batch_dir, run["run_id"])
         plan = {"batch_dir": str(batch.folder), "endpoint": gateway.endpoint, "concurrency": preview["user_limit"],
-                "requests": [_task(candidate, item, run["model"], run["background"])
+                "requests": [_task(candidate, item, run["model"], run["background"], run.get("run_params"))
                              for item in _selected(candidate, run["selected_ids"])]}
         batch.init(plan)
         return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event)

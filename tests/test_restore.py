@@ -13,7 +13,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills/batch-image/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from batch_image.compare import comparison_png
-from batch_image.restore import check_restored, restore_image
+from batch_image.restore import check_restored, detect_image, restore_image
 
 
 def png(image):
@@ -91,18 +91,81 @@ class RestoreTests(unittest.TestCase):
                 self.assertEqual(diagnostics.iou, intersection / 100_000)
                 self.assertEqual(diagnostics.passed, passing)
 
-    def test_reports_opaque_raw_or_empty_subject_without_faking_a_mask(self):
+    def test_restores_opaque_or_low_alpha_raw_with_contain_without_faking_a_mask(self):
         source = rectangle((20, 20), (4, 4, 15, 15), (20, 99, 135, 255))
-        for raw in (Image.new("RGB", (40, 40), "#334455"),
-                    Image.new("RGBA", (40, 40), (22, 44, 67, 127)),
-                    Image.new("RGBA", (40, 40), (22, 44, 67, 160))):
+        for raw, rgb_alpha in ((Image.new("RGB", (40, 40), "#334455"), (51, 68, 85, 255)),
+                               (Image.new("RGBA", (40, 40), (22, 44, 67, 127)), (22, 44, 67, 127)),
+                               (Image.new("RGBA", (40, 40), (22, 44, 67, 160)), (22, 44, 67, 160))):
             with self.subTest(mode=raw.mode, pixel=raw.getpixel((0, 0))):
                 result = restore_image(source, raw)
-                self.assertIsNone(result.image)
-                self.assertIsNone(result.png)
+
+                self.assertIsNotNone(result.png)
+                self.assertEqual(result.image.size, (20, 20))
+                actual = result.image.getpixel((10, 10))
+                self.assertEqual(actual[3], rgb_alpha[3])
+                self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(actual[:3], rgb_alpha[:3])))
+                self.assertEqual(result.diagnostics.method, "contain")
                 self.assertFalse(result.diagnostics.passed)
                 self.assertIsNone(result.diagnostics.iou)
                 self.assertIn("无法定位主体", " ".join(result.diagnostics.issues))
+
+    def test_opaque_fallback_fits_full_frame_to_original_canvas_without_cropping(self):
+        source = rectangle((20, 20), (4, 4, 15, 15), (20, 99, 135, 255))
+        raw = Image.new("RGB", (40, 20), "#123456")
+        draw = ImageDraw.Draw(raw)
+        draw.rectangle((0, 0, 9, 19), "#d02025")
+        draw.rectangle((30, 0, 39, 19), "#2590cf")
+
+        result = restore_image(source, raw)
+
+        self.assertIsNotNone(result.png)
+        with Image.open(io.BytesIO(result.png)) as decoded:
+            self.assertEqual(decoded.size, (20, 20))
+            self.assertEqual(decoded.getchannel("A").getbbox(), (0, 5, 20, 15))
+            self.assertEqual(decoded.getpixel((0, 10)), (208, 32, 37, 255))
+            self.assertEqual(decoded.getpixel((19, 10)), (37, 144, 207, 255))
+        self.assertFalse(result.diagnostics.raw_has_transparency)
+        self.assertFalse(result.diagnostics.passed)
+
+    def test_opaque_background_with_an_internal_alpha_speck_does_not_count_as_a_silhouette(self):
+        source = rectangle((20, 20), (4, 4, 15, 15), (20, 99, 135, 255))
+        raw = Image.new("RGBA", (40, 40), "#334455")
+        raw.putpixel((20, 20), (0, 0, 0, 0))
+
+        result = restore_image(source, raw)
+
+        self.assertEqual(result.diagnostics.method, "contain")
+        self.assertEqual(result.image.getpixel((0, 0)), (51, 68, 85, 255))
+        self.assertTrue(result.diagnostics.raw_has_transparency)
+        self.assertIsNone(result.diagnostics.iou)
+        self.assertFalse(result.diagnostics.passed)
+
+    def test_infers_an_opaque_subject_from_a_solid_border_and_keeps_its_background(self):
+        source = rectangle((64, 56), (25, 22, 39, 33), "#102060")
+        raw = Image.new("RGB", (44, 36), "#f5f5ee")
+        ImageDraw.Draw(raw).rectangle((6, 5, 20, 16), fill="#8e293c")
+
+        result = restore_image(source, raw)
+
+        self.assertEqual(result.diagnostics.method, "subject_rgb")
+        self.assertEqual(result.diagnostics.offset, (19, 17))
+        self.assertEqual(result.image.getpixel((25, 22)), (142, 41, 60, 255))
+        self.assertEqual(result.image.getpixel((19, 17)), (245, 245, 238, 255))
+        self.assertEqual(result.image.getpixel((62, 52)), (245, 245, 238, 255))
+        self.assertFalse(result.diagnostics.passed)
+        self.assertFalse(result.diagnostics.raw_has_transparency)
+        self.assertEqual(detect_image(source, raw), result.diagnostics)
+
+    def test_opaque_subject_inference_falls_back_if_the_frame_would_be_cropped(self):
+        source = rectangle((44, 36), (25, 22, 39, 33), "#102060")
+        raw = Image.new("RGB", (44, 36), "#f5f5ee")
+        ImageDraw.Draw(raw).rectangle((6, 5, 20, 16), fill="#8e293c")
+
+        result = restore_image(source, raw)
+
+        self.assertEqual(result.diagnostics.method, "contain")
+        self.assertEqual(result.image.getpixel((43, 35)), (245, 245, 238, 255))
+        self.assertEqual(result.image.getpixel((6, 5)), (142, 41, 60, 255))
 
     def test_large_empty_canvas_keeps_antialiasing_when_downsampling_small_subject(self):
         source = rectangle((1024, 1024), (480, 580, 510, 610), (23, 14, 177, 255))

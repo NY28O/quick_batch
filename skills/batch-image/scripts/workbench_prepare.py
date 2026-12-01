@@ -8,7 +8,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
 from batch_image.catalog_workspace import (
@@ -133,16 +133,6 @@ class PreparePanel(QWidget):
         self.image_prompt.setMaximumHeight(86)
         self.image_prompt.textChanged.connect(self._prompt_changed)
         form.addRow("逐图模板", self.image_prompt)
-        self.size = self._parameter(("auto", "1024x1024", "1536x1024", "1024x1536"))
-        self.quality = self._parameter(("auto", "low", "medium", "high"))
-        self.format = self._parameter(("png", "jpeg", "webp"))
-        self.amount = QSpinBox()
-        self.amount.setRange(1, 10)
-        form.addRow("输出尺寸", self.size)
-        form.addRow("输出质量", self.quality)
-        form.addRow("输出格式", self.format)
-        form.addRow("每图输出数", self.amount)
-
         self.override = QPlainTextEdit()
         self.override.setPlaceholderText("留空时使用批量提示词和逐图模板")
         self.override.setMinimumHeight(66)
@@ -174,14 +164,6 @@ class PreparePanel(QWidget):
         layout.addLayout(actions)
         self._show_page(0)
         self._show_override(None)
-
-    @staticmethod
-    def _parameter(options):
-        field = QComboBox()
-        field.setEditable(True)
-        field.addItem("网关默认", "")
-        field.addItems(options)
-        return field
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -401,22 +383,12 @@ class PreparePanel(QWidget):
         if preset is not None:
             self.prompt.setPlainText(preset["prompt"])
             self.image_prompt.setPlainText(preset.get("image_prompt", ""))
-            params = dict(preset["params"])
-            for key, field in (("size", self.size), ("quality", self.quality), ("output_format", self.format)):
-                value = params.pop(key, None)
-                field.setEditText(str(value)) if value is not None else field.setCurrentIndex(0)
-            amount = params.pop("n", 1)
-            self.amount.setValue(amount if type(amount) is int else 1)
-            self._extra_params = params
+        # 旧预设的参数作为提交页的初始值保留。
+        self._extra_params = dict(preset["params"]) if preset is not None else {}
         self._update_actions()
 
     def _preset_value(self, name=None):
         params = dict(self._extra_params)
-        for key, field in (("size", self.size), ("quality", self.quality), ("output_format", self.format)):
-            value = field.currentText().strip()
-            if value and value != "网关默认":
-                params[key] = value
-        params["n"] = self.amount.value()
         result = {"prompt": self.prompt.toPlainText(), "params": params}
         if self.image_prompt.toPlainText().strip():
             result["image_prompt"] = self.image_prompt.toPlainText()

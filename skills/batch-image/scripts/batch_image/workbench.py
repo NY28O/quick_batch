@@ -222,11 +222,14 @@ def _run_path(batch_dir: Path, run_id: str) -> Path:
     return Path(batch_dir) / "runs" / run_id
 
 
-def create_run_snapshot(batch_dir: Path, selected_ids: list[str], model: str, background: str, scheduler: dict) -> dict:
+def create_run_snapshot(batch_dir: Path, selected_ids: list[str], model: str, background: str, scheduler: dict,
+                        *, run_params=None) -> dict:
     if any(not isinstance(value, str) or not value.strip() for value in (model, background)):
         raise ValueError("请选择运行模型和背景")
     result = {"schema": 1, "run_id": uuid.uuid4().hex, "model": model, "background": background,
               "scheduler": _object(scheduler, "调度设置")}
+    if run_params is not None:
+        result["run_params"] = _object(run_params, "运行参数")
     candidate = load_candidate_snapshot(batch_dir)
     result["selected_ids"] = [row["id"] for row in _verify(candidate, selected_ids)]
     result["candidate_sha256"] = sha(canonical(candidate))

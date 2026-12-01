@@ -28,6 +28,45 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, '请安装桌面依赖')
 class SubmitPageTests(unittest.TestCase):
+    def test_switching_models_preserves_compatible_values_and_surfaces_conflicts(self):
+        from batch_image.capabilities import Catalog
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            window = WorkbenchWindow(Path(directory).resolve(), page_factories={"submit": build_submit})
+            try:
+                controller = window.pages["submit"].submit
+                controller.catalog = Catalog({
+                    "first": {"capabilities": {"size": ["1024x1024"], "output_format": ["png", "jpeg"],
+                                               "background": ["transparent"], "transparent_formats": ["png"]}},
+                    "second": {"capabilities": {"operations": {"enum": ["generate"]},
+                                                "size": ["1024x1024", "768x1024"],
+                                                "output_format": ["jpeg"], "background": ["auto"]}},
+                    "unknown": {},
+                })
+                for model in controller.catalog.models:
+                    controller.model.addItem(model)
+                size = controller.parameters["size"]
+                size.setCurrentIndex(size.findData("1024x1024"))
+                fmt = controller.parameters["output_format"]
+                fmt.setCurrentIndex(fmt.findData("png"))
+                controller.background.setChecked(True)
+                self.assertEqual(fmt.findData("jpeg"), -1)
+                controller.model.setCurrentText("second")
+                self.assertEqual(size.currentData(), "1024x1024")
+                self.assertIn("不兼容", fmt.currentText())
+                self.assertTrue(controller.background.isChecked())
+                self.assertIn("不支持", controller.background.text())
+                self.assertIn("不支持原图编辑", controller.capability_note.text())
+                controller.model.setCurrentText("unknown")
+                self.assertEqual(size.findData("768x1024"), -1)
+                self.assertIn("未验证", controller.capability_note.text())
+            finally:
+                window.close()
+                app.processEvents()
+
     def test_refresh_autofills_and_reloads_codex_gateway(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
@@ -367,7 +406,11 @@ class SubmissionTests(unittest.TestCase):
             try:
                 gateway = Gateway(f'http://127.0.0.1:{server.server_port}/v1', 'mock-key')
                 catalog = gateway.discover()
-                preview = preview_run(batch, ['one'], gateway.endpoint, catalog, 'test-model', 'transparent', 4)
+                # 已冻结的 PNG 参数可被本次提交设置清除，以使用网关默认格式。
+                settings = {'output_format': None, 'quality': 'high', 'n': 1}
+                preview = preview_run(batch, ['one'], gateway.endpoint, catalog, 'test-model', 'transparent', 4,
+                                      run_params=settings)
+                self.assertEqual(preview['effective_parameters'], [{'quality': 'high', 'n': 1}])
                 self.assertFalse((batch / 'runs').exists())
                 self.assertTrue(preview['unknown'])
                 self.assertFalse(preview['conflicts'])
@@ -386,6 +429,10 @@ class SubmissionTests(unittest.TestCase):
                 self.assertEqual(run_status(batch, run)['counts'], {'done': 1})
                 self.assertEqual(len(calls), 1)
                 self.assertIn(b'transparent', calls[0][1])
+                self.assertIn(b'name="quality"\r\n\r\nhigh\r\n', calls[0][1])
+                self.assertNotIn(b'name="output_format"', calls[0][1])
+                from batch_image.workbench import load_run_snapshot
+                self.assertEqual(load_run_snapshot(batch, run)['run_params'], settings)
             finally:
                 server.shutdown()
                 server.server_close()

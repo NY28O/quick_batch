@@ -1,4 +1,4 @@
-"""在新窗口中选择并导出已有 Quick Batch 批次。"""
+"""按当前批次、全部批次或旧批次选择图片并另保存。"""
 
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -47,14 +47,13 @@ def open_desktop_batches(workspace, kind):
     for row in resources["items"]:
         if row["kind"] != kind or row["status"] not in ("present", "replaced"):
             continue
-        run = row["source"]["run_id"]
         folder = Path(row["batch"])
-        by_run.setdefault((folder, run), []).append(DesktopImage(
+        by_run.setdefault(folder, []).append(DesktopImage(
             row["id"], row["source"]["task_id"], Path(row["path"]), row["status"],
             "文件已变动" if row["status"] == "replaced" else "可导出",
         ))
-    batches = tuple(BatchEntry(folder / "runs" / run, f"{folder.name} · {run[:8]}", 0, tuple(images))
-                    for (folder, run), images in reversed(tuple(by_run.items())))
+    batches = tuple(BatchEntry(folder, folder.name, 0, tuple(images))
+                    for folder, images in reversed(tuple(by_run.items())))
     return SimpleNamespace(batches=batches, skipped=len(resources["skipped"]))
 
 
@@ -185,6 +184,8 @@ class ExportPanel(QWidget):
         self.current_page = 0
         self.filtered = ()
         self.loading = self.exporting = False
+        self.pending_refresh = False
+        self.save_batch = None
         self.cache = OrderedDict()
         self.thumbnail_generation = 0
         self.thumbnail_stop = None
@@ -194,19 +195,31 @@ class ExportPanel(QWidget):
         self.icon_queue.setInterval(30)
         self.icon_queue.timeout.connect(self.load_thumbnails)
 
-        body = QHBoxLayout(self)
-        body.setContentsMargins(0, 0, 0, 0)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        heading = QHBoxLayout()
+        heading.addWidget(_text("图片另保存", "saveHeading"), 1)
+        heading.addWidget(_text("范围"))
+        self.save_scope = QComboBox()
+        self.save_scope.setObjectName("saveScope")
+        self.save_scope.setAccessibleName("另保存的批次范围")
+        for title, key in (("当前批次", "current"), ("全部批次", "all"), ("旧批次", "legacy")):
+            self.save_scope.addItem(title, key)
+        if self.extra:
+            self.save_scope.setCurrentIndex(self.save_scope.findData("legacy"))
+        heading.addWidget(self.save_scope)
+        layout.addLayout(heading)
+        body = QHBoxLayout()
+        layout.addLayout(body, 1)
         body.setSpacing(10)
 
         left_layout = self.column(body, 144, 185)
-        left_layout.addWidget(_text("运行批次", "exportHeading"))
+        left_layout.addWidget(_text("批次", "exportHeading"))
         self.kind = QComboBox()
         self.kind.setObjectName("exportKind")
         self.kind.setAccessibleName("产物类型")
-        for name, key in (("模型原始返回", "raw"), ("恢复稿", "restore"), ("旧批次", "legacy")):
+        for name, key in (("恢复稿", "restore"), ("模型原始回图", "raw")):
             self.kind.addItem(name, key)
-        if self.extra:
-            self.kind.setCurrentIndex(self.kind.findData("legacy"))
         left_layout.addWidget(self.kind)
         self.search = QLineEdit()
         self.search.setObjectName("exportSearch")
@@ -291,7 +304,7 @@ class ExportPanel(QWidget):
         details.addWidget(self.review, 1)
         self.remove = _button("移除选中图片", "exportRemove")
         details.addWidget(self.remove)
-        details.addWidget(_text("导出位置", "exportHeading"))
+        details.addWidget(_text("另保存位置", "exportHeading"))
         self.destination = _text("尚未选择", "subtle")
         self.destination.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         details.addWidget(self.destination)
@@ -301,7 +314,7 @@ class ExportPanel(QWidget):
         self.overview.setObjectName("exportOverview")
         self.overview.setChecked(True)
         details.addWidget(self.overview)
-        self.go = _button("导出 0 张", "exportGo")
+        self.go = _button("另保存 0 张", "exportGo")
         self.go.setProperty("exportAction", True)
         details.addWidget(self.go)
         self.notice = _text("", "subtle")
@@ -313,6 +326,7 @@ class ExportPanel(QWidget):
         self.setStyleSheet("""
             QFrame[exportColumn="true"] { border: 1px solid #30323a; border-radius: 8px; }
             QLabel#exportHeading, QLabel#exportPickedCount { font-weight: 650; }
+            QLabel#saveHeading { font-size: 16px; font-weight: 700; }
             QListWidget#exportBatches::item { padding: 6px 4px; }
             QToolButton#exportCard {
                 background: #191b21; border: 1px solid #343640; border-radius: 8px; padding: 5px;
@@ -330,6 +344,7 @@ class ExportPanel(QWidget):
         self.add_batch.clicked.connect(self.pick_batch)
         self.search.textChanged.connect(self.render_batches)
         self.batches.currentItemChanged.connect(self.choose_batch)
+        self.save_scope.currentIndexChanged.connect(self.change_kind)
         self.kind.currentIndexChanged.connect(self.change_kind)
         self.scope.currentIndexChanged.connect(self.apply_scope)
         self.start_group.currentIndexChanged.connect(lambda _: self.change_bounds(self.start_group, self.end_group))
@@ -346,6 +361,7 @@ class ExportPanel(QWidget):
         self.directory.clicked.connect(self.choose_directory)
         self.go.clicked.connect(self.export_images)
         self.add_batch.setVisible(self.active_kind == "legacy")
+        self.kind.setVisible(self.active_kind != "legacy")
         self.render_batches()
         self.render_review()
         self.update_actions()
@@ -366,18 +382,39 @@ class ExportPanel(QWidget):
 
     @property
     def active_kind(self):
-        return self.kind.currentData()
+        return "legacy" if self.save_scope.currentData() == "legacy" else self.kind.currentData()
 
     @property
     def selected(self):
         return self.picks.setdefault(self.active_kind, {})
 
     @property
+    def selected_in_scope(self):
+        selected = self.selected
+        if self.save_scope.currentData() != "current":
+            return selected
+        return {key: entry for key, entry in selected.items() if entry[0] == self.save_batch}
+
+    @property
     def rows(self):
         return self.catalog.get(self.active_kind, {})
 
+    def set_save_batch(self, batch):
+        batch = Path(batch) if batch is not None else None
+        if batch == self.save_batch:
+            return
+        self.save_batch = batch
+        if self.active_kind == "legacy":
+            return
+        for combo, key in ((self.save_scope, "current"), (self.kind, "restore")):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(key))
+            combo.blockSignals(False)
+        self.change_kind()
+
     def update_catalog(self):
         if self.loading or self.exporting:
+            self.pending_refresh = True
             return
         self.loading = True
         self.notice.setText("正在读取批次…")
@@ -396,11 +433,12 @@ class ExportPanel(QWidget):
             rows = {entry.path: entry for entry in catalog.batches}
             self.catalog[kind] = rows
             current = {_image_key(image): (entry.path, image) for entry in rows.values() for image in entry.images}
-            for key in tuple(self.selected):
+            selected = self.picks.setdefault(kind, {})
+            for key in tuple(selected):
                 if key in current:
-                    self.selected[key] = current[key]
+                    selected[key] = current[key]
                 else:
-                    del self.selected[key]
+                    del selected[key]
             self.thumbnail_generation += 1
             if self.thumbnail_stop is not None:
                 self.thumbnail_stop.set()
@@ -411,17 +449,28 @@ class ExportPanel(QWidget):
                 message += f" · 跳过 {catalog.skipped} 项"
             if not rows and kind == "legacy":
                 message = "未找到旧批次。可将批次放在 runs，或手动添加。"
+            if kind != "legacy" and self.save_scope.currentData() == "current":
+                message = "当前批次没有此类图片" if self.save_batch else "请先选择上方的候选批次"
+                if self.save_batch in rows:
+                    message = f"当前批次有 {len(rows[self.save_batch].images)} 张"
             self.notice.setText(message)
             self.update_actions()
+            self.finish_refresh()
 
         def failed(reason):
             self.loading = False
             self.notice.setText(reason)
             self.update_actions()
+            self.finish_refresh()
 
         if self.window.run_job(load, loaded, failed) is None:
             self.loading = False
             self.update_actions()
+
+    def finish_refresh(self):
+        if self.pending_refresh:
+            self.pending_refresh = False
+            self.update_catalog()
 
     def pick_batch(self):
         chosen = QFileDialog.getExistingDirectory(self, "选择含有 snapshot.json 的旧批次目录")
@@ -435,6 +484,7 @@ class ExportPanel(QWidget):
 
     def change_kind(self):
         self.add_batch.setVisible(self.active_kind == "legacy")
+        self.kind.setVisible(self.active_kind != "legacy")
         if self.search.text():
             self.search.clear()
         else:
@@ -450,6 +500,8 @@ class ExportPanel(QWidget):
         previous = self.active.get(self.active_kind)
         first = None
         for key, entry in self.rows.items():
+            if self.save_scope.currentData() == "current" and key != self.save_batch:
+                continue
             if words and words not in entry.name.casefold() and words not in str(key).casefold():
                 continue
             subtitle = f"{len(entry.images)} 张"
@@ -584,7 +636,9 @@ class ExportPanel(QWidget):
             self.refresh_picks()
 
     def clear_picks(self):
-        self.selected.clear()
+        selected = self.selected
+        for key in tuple(self.selected_in_scope):
+            del selected[key]
         self.refresh_picks()
 
     def remove_current(self):
@@ -616,7 +670,7 @@ class ExportPanel(QWidget):
         self.review.clear()
         self.review_items = {}
         batches = {}
-        for key, (path, image) in self.selected.items():
+        for key, (path, image) in self.selected_in_scope.items():
             batches.setdefault(path, []).append((key, image))
         item = self.batches.currentItem()
         active = item.data(USER_ROLE) if item is not None else None
@@ -720,13 +774,14 @@ class ExportPanel(QWidget):
         ready = not (self.loading or self.exporting)
         self.refresh.setEnabled(ready)
         self.add_batch.setEnabled(ready)
+        self.save_scope.setEnabled(ready)
         self.kind.setEnabled(ready)
         self.directory.setEnabled(ready)
         self.overview.setEnabled(not self.exporting)
         self.scope.setEnabled(bool(self.batches.currentItem()))
         self.select_range.setEnabled(not self.exporting and bool(self.filtered))
         self.deselect_range.setEnabled(not self.exporting and bool(self.filtered))
-        total = len(self.selected)
+        total = len(self.selected_in_scope)
         self.count.setText(f"已选 {total} 张")
         self.clear.setEnabled(not self.exporting and bool(total))
         row = self.review.currentItem()
@@ -734,13 +789,13 @@ class ExportPanel(QWidget):
         target = self.targets.get(self.active_kind)
         self.destination.setText(_short(target.name or str(target), 18) if target is not None else "尚未选择")
         self.destination.setToolTip(str(target) if target is not None else "")
-        self.go.setText(f"导出 {total} 张")
+        self.go.setText(f"另保存 {total} 张")
         self.go.setEnabled(ready and bool(total) and target is not None)
 
     def export_images(self):
         kind = self.active_kind
         target = self.targets.get(kind)
-        picking = [image for _, image in self.selected.values()]
+        picking = [image for _, image in self.selected_in_scope.values()]
         if self.loading or self.exporting or target is None or not picking:
             return
         thumbnails = self.overview.isChecked()
@@ -761,11 +816,13 @@ class ExportPanel(QWidget):
                 self.targets.pop(kind, None)
                 self.update_actions()
             self.show_result(result, target)
+            self.finish_refresh()
 
         def failed(reason):
             self.exporting = False
             self.update_actions()
             self.notice.setText(reason)
+            self.finish_refresh()
 
         if self.window.run_job(publish, finish, failed) is None:
             self.exporting = False
@@ -780,18 +837,18 @@ class ExportPanel(QWidget):
             prefix = f"{Path(row['path']).name}：" if row.get("path") else ""
             details.append(prefix + reasons.get(row.get("reason"), "文件不可用或已变化"))
         details.extend(f"{name}：缩略图不可用" for name in result.get("thumbnail_errors", ()))
-        summary = f"已导出 {result['copied_images']} 张"
+        summary = f"已另保存 {result['copied_images']} 张"
         if details:
             summary += f" · {len(details)} 项未完成"
             self.notice.setToolTip("\n".join(details[:30]))
         self.notice.setText(summary)
         result_box = QMessageBox(self)
-        result_box.setWindowTitle("导出结果")
+        result_box.setWindowTitle("另保存结果")
         result_box.setTextFormat(Qt.TextFormat.PlainText)
         result_box.setText(summary + f"\n{target}")
         if details:
             result_box.setDetailedText("\n".join(details))
-        open_result = result_box.addButton("打开导出目录", QMessageBox.ButtonRole.ActionRole)
+        open_result = result_box.addButton("打开保存目录", QMessageBox.ButtonRole.ActionRole)
         open_result.setEnabled(bool(result["copied_images"]))
         result_box.addButton(QMessageBox.StandardButton.Close)
         result_box.exec()
@@ -801,5 +858,15 @@ class ExportPanel(QWidget):
 
 def build_export(window, page):
     panel = ExportPanel(window, page)
-    page.content.addWidget(panel)
-    page.on_enter = panel.update_catalog
+    page.content.addWidget(panel, 2)
+    page.set_save_batch = panel.set_save_batch
+    page.refresh_save = panel.update_catalog
+    previous = getattr(page, "on_enter", None)
+
+    def on_enter():
+        if previous is not None:
+            previous()
+        if not panel.loading:
+            panel.update_catalog()
+
+    page.on_enter = on_enter

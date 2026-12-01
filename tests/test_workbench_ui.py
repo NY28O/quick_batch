@@ -23,14 +23,15 @@ class WorkbenchWindowTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_navigate_five_pages_without_network_or_writes(self):
+    def test_navigate_four_pages_without_network_or_writes(self):
         from workbench_ui import WorkbenchWindow
 
         with tempfile.TemporaryDirectory() as directory, patch.object(socket, 'getaddrinfo', side_effect=AssertionError('离线窗口不应联网')):
             workspace = Path(directory) / 'workspace'
             window = WorkbenchWindow(workspace)
             try:
-                for index, (key, title) in enumerate((('prepare', '批次准备'), ('submit', '批量提交'), ('restore', '图片恢复'), ('export', '导出'), ('resources', '资源管理'))):
+                self.assertNotIn('export', window.navigation_buttons)
+                for index, (key, title) in enumerate((('prepare', '批次准备'), ('submit', '批量提交'), ('restore', '图片恢复与另保存'), ('resources', '资源管理'))):
                     window.navigation_buttons[key].click()
                     self.assertEqual(window.current_page, key)
                     self.assertEqual(window.stack.currentIndex(), index)
@@ -45,7 +46,7 @@ class WorkbenchWindowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'report.json'
             self.assertEqual(smoke_test(report), 0)
-            self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['pages'], ['prepare', 'submit', 'restore', 'export', 'resources'])
+            self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['pages'], ['prepare', 'submit', 'restore', 'resources'])
 
     def test_cross_batch_export_keeps_existing_results_and_avoids_same_name(self):
         from PIL import Image

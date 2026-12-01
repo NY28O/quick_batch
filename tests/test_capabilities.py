@@ -79,6 +79,17 @@ class CapabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '模型列表'):
             self.gateway.discover()
 
+    def test_discovers_models_declaring_operations_as_enum(self):
+        self.data = {'models': [
+            {'id': 'edit-model', 'capabilities': {'operations': {'enum': ['edit']}}},
+            {'id': 'chat-model', 'capabilities': {'operations': {'enum': ['chat']}}},
+            {'id': 'disabled-model', 'capabilities': {'operations': False}},
+        ]}
+        catalog = self.gateway.discover()
+        self.assertEqual(set(catalog.models), {'edit-model'})
+        operation = check_parameters(catalog, 'edit-model', 'edit', {})[0]
+        self.assertEqual(operation['state'], 'supported')
+
     def test_local_codex_uses_enabled_image_routes_separately_from_chat_catalog(self):
         self.data = {'data': [{'id': 'chat-main'}, {'id': 'gpt-image-listed', 'capabilities': {
             'operations': ['edit'], 'background': ['transparent'],
@@ -163,8 +174,45 @@ class CapabilityTests(unittest.TestCase):
                      if row['state'] == 'conflict']
         for field in ('operation', 'quality', 'n', 'transparent_format', 'restriction'):
             self.assertIn(field, conflicts)
-        self.assertEqual({row['state'] for row in check_parameters(catalog, 'only-name', 'edit', base)}, {'unknown'})
+        unknown_rows = check_parameters(catalog, 'only-name', 'edit', base)
+        self.assertEqual({row['state'] for row in unknown_rows}, {'unknown'})
+        self.assertEqual({row['field']: row.get('value') for row in unknown_rows},
+                         {'operation': 'edit', 'size': 'auto', 'quality': 'high', 'n': 1,
+                          'output_format': 'png', 'background': 'transparent',
+                          'transparent_format': 'png', 'restriction': None})
         self.assertEqual({row['state'] for row in check_parameters(catalog, 'missing', 'edit', base)}, {'conflict'})
+
+    def test_form_options_follow_model_and_transparent_format_declarations(self):
+        from batch_image.capabilities import parameter_options
+
+        catalog = self.gateway.discover()
+        self.assertEqual(parameter_options(catalog, 'm', {'background': 'transparent'}), {
+            'size': ['auto', '1024x1024'], 'quality': ['high'], 'n': [1, 2],
+            'output_format': ['png'], 'background': ['transparent'],
+        })
+        self.assertEqual(parameter_options(catalog, 'only-name'),
+                         dict.fromkeys(('size', 'quality', 'n', 'output_format', 'background')))
+        restricted = catalog.models['m']['capabilities']
+        restricted['background'] = ['auto']
+        restricted['quality'] = ['low', 'high']
+        options = parameter_options(catalog, 'm', {'size': 'auto'})
+        self.assertEqual(options['background'], [])
+        self.assertEqual(options['quality'], ['high'])
+
+    def test_known_jpeg_cannot_be_confirmed_as_transparent_even_without_declarations(self):
+        checks = check_parameters(self.gateway.discover(), 'only-name', 'edit',
+                                  {'background': 'transparent', 'output_format': 'jpeg'})
+        self.assertIn(('transparent_format', 'conflict'), [(row['field'], row['state']) for row in checks])
+
+    def test_transparency_is_unavailable_when_declared_formats_cannot_carry_alpha(self):
+        from batch_image.capabilities import parameter_options
+
+        catalog = self.gateway.discover()
+        cap = catalog.models['m']['capabilities']
+        cap['output_format'] = ['jpeg']
+        self.assertEqual(parameter_options(catalog, 'm')['background'], [])
+        checks = check_parameters(catalog, 'm', 'edit', {'background': 'transparent'})
+        self.assertIn(('transparent_format', 'conflict'), [(row['field'], row['state']) for row in checks])
 
     def test_transparency_probe_is_persisted_and_bound_to_effective_request(self):
         task = {'id': 'test', 'operation': 'generate', 'files': [],

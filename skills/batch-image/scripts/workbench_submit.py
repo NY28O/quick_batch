@@ -8,11 +8,13 @@ from queue import Empty, SimpleQueue
 
 from PySide6.QtCore import QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QPushButton, QSpinBox, QTableWidget,
                                QTableWidgetItem, QWidget)
 
-from batch_image.capabilities import Gateway, is_local_codex_gateway, load_codex_gateway_config
+from batch_image.capabilities import (PARAMETER_FIELDS, Gateway, is_local_codex_gateway, load_codex_gateway_config,
+                                      parameter_options, supports_operation)
 from batch_image.manifest import MAX_CONCURRENCY
 from batch_image.submission import execute_run, preview_run, probe_task, resume_run, run_status
 from batch_image.workbench import list_workbench_batches, list_workbench_runs
@@ -24,6 +26,8 @@ STATE = {"pending": "待发", "sending": "在途", "done": "成功", "failed": "
 FIELDS = {"operation": "模式", "size": "尺寸", "quality": "质量", "n": "输出数量",
           "output_format": "输出格式", "background": "透明背景", "transparent_format": "透明格式",
           "restriction": "组合限制"}
+PARAMETER_LABELS = {"size": "输出尺寸", "quality": "输出质量", "output_format": "输出格式", "n": "每图输出数"}
+_INHERIT = ("inherit",)
 REASONS = {"rate_limited": "网关返回 429，原因未明", "rate_limit": "网关返回 429，短暂停发",
            "rate_limit_reduced": "网关返回 429，触发降并发保护", "auth": "网关权限错误",
            "rate_limit_exhausted": "反复收到 429，请人工核查", "service_errors": "多次服务异常，请人工核查",
@@ -56,6 +60,14 @@ class SubmitController:
         self.key.setPlaceholderText("留空使用 BATCH_IMAGE_API_KEY")
         self.model = QComboBox()
         self.background = QCheckBox("请求透明背景")
+        self.parameters = {key: QComboBox() for key in PARAMETER_FIELDS}
+        self.capability_note = QLabel("请先刷新并选择模型。")
+        self.capability_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.capability_note.setWordWrap(True)
+        self._background_unavailable = False
+        self._supports_edit = True
+        self._values = {key: None for key in PARAMETER_FIELDS}
+        self._mixed_legacy = set()
         self.limit = QSpinBox()
         self.limit.setRange(1, MAX_CONCURRENCY)
         self.limit.setValue(MAX_CONCURRENCY)
@@ -94,12 +106,30 @@ class SubmitController:
         form = QFormLayout(controls)
         form.setContentsMargins(0, 0, 0, 0)
         for title, items in (("冻结批次", [self.batch, self.reload]), ("网关", [self.endpoint, self.fetch]),
-                             ("密钥", [self.key]), ("运行设置", [self.model, self.background, QLabel("并发上限"), self.limit]),
+                             ("密钥", [self.key]), ("运行设置", [QLabel("并发上限"), self.limit]),
                              ("历史运行", [self.run, self.resume, self.pause])):
             row = QHBoxLayout()
             for item in items:
                 row.addWidget(item)
             form.addRow(title, row)
+        parameters = QGroupBox("参数设置")
+        parameters.setObjectName("parameterSettings")
+        params_layout = QGridLayout(parameters)
+        model_label = QLabel("模型")
+        model_label.setBuddy(self.model)
+        params_layout.addWidget(model_label, 0, 0)
+        params_layout.addWidget(self.model, 0, 1, 1, 3)
+        for index, (key, combo) in enumerate(self.parameters.items()):
+            row, offset = index // 2 + 1, (index % 2) * 2
+            label = QLabel(PARAMETER_LABELS[key])
+            label.setBuddy(combo)
+            combo.setAccessibleName(PARAMETER_LABELS[key])
+            params_layout.addWidget(label, row, offset)
+            params_layout.addWidget(combo, row, offset + 1)
+        params_layout.setColumnStretch(1, 1)
+        params_layout.setColumnStretch(3, 1)
+        params_layout.addWidget(self.background, 3, 0, 1, 4)
+        params_layout.addWidget(self.capability_note, 4, 0, 1, 4)
         actions = QHBoxLayout()
         for button in (self.all, self.none, self.check, self.probe, self.send):
             actions.addWidget(button)
@@ -109,6 +139,7 @@ class SubmitController:
         for button in (self.review_uncertain, self.retry_uncertain, self.timing):
             history_actions.addWidget(button)
         page.content.addWidget(controls)
+        page.content.addWidget(parameters)
         page.content.addLayout(actions)
         page.content.addLayout(history_actions)
         page.content.addWidget(self.tasks, 1)
@@ -129,14 +160,17 @@ class SubmitController:
         self.none.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Unchecked))
         self.endpoint.textChanged.connect(self.gateway_address_changed)
         self.key.textChanged.connect(self.forget_catalog)
-        for signal in (self.model.currentIndexChanged, self.limit.valueChanged, self.background.toggled):
-            signal.connect(self.invalidate_check)
+        self.model.currentIndexChanged.connect(self.refresh_parameters)
+        self.background.toggled.connect(self.refresh_parameters)
+        self.limit.valueChanged.connect(self.invalidate_check)
+        for key, combo in self.parameters.items():
+            combo.currentIndexChanged.connect(lambda index, field=key: self.change_parameter(field) if index >= 0 else None)
         self.timer = QTimer(page)
         self.timer.setInterval(200)
         self.timer.timeout.connect(self.drain_events)
         self.timer.start()
         page.on_enter = self.refresh_batches
-        self.update_buttons()
+        self.refresh_parameters()
 
     def refresh_batches(self):
         if self.busy:
@@ -162,6 +196,7 @@ class SubmitController:
         self.tasks.setRowCount(0)
         self.rows = {}
         selected = self.batch.currentData()
+        previous = self.shown_batch
         self.shown_batch = selected[0] if selected else None
         if selected:
             unchecked = self.unchecked.get(self.shown_batch, set())
@@ -174,6 +209,17 @@ class SubmitController:
                 self.tasks.setItem(row, 1, QTableWidgetItem(task["id"]))
                 self.tasks.setItem(row, 2, QTableWidgetItem(task["path"]))
                 self.rows[task["id"]] = row
+        if previous != self.shown_batch:
+            jobs = selected[1]["selected"] if selected else []
+            self._mixed_legacy.clear()
+            for key in PARAMETER_FIELDS:
+                values = [(job.get("params") or {}).get(key) for job in jobs]
+                if values and any(v != values[0] for v in values):
+                    self._values[key] = _INHERIT
+                    self._mixed_legacy.add(key)
+                else:
+                    self._values[key] = values[0] if values else None
+            self.refresh_parameters()
         self.refresh_runs()
         self.update_buttons()
 
@@ -213,9 +259,14 @@ class SubmitController:
         enabled = not self.busy
         selected = self.batch.currentData() is not None
         ready = selected and self.catalog is not None and self.model.currentIndex() >= 0
-        for widget in (self.batch, self.reload, self.endpoint, self.key, self.model, self.background,
+        for widget in (self.batch, self.reload, self.endpoint, self.key, self.model,
                        self.limit, self.run, self.all, self.none):
             widget.setEnabled(enabled)
+        has_model = self.catalog is not None and self.model.currentIndex() >= 0
+        self.background.setEnabled(enabled and has_model and (not self._background_unavailable
+                                                               or self.background.isChecked()))
+        for combo in self.parameters.values():
+            combo.setEnabled(enabled and has_model and combo.count() > 1)
         if self._table_locked != self.busy:
             self._table_locked = self.busy
             previous = self.tasks.blockSignals(True)
@@ -228,8 +279,9 @@ class SubmitController:
             finally:
                 self.tasks.blockSignals(previous)
         self.fetch.setEnabled(enabled)
-        for button in (self.check, self.probe, self.send):
-            button.setEnabled(enabled and ready)
+        self.check.setEnabled(enabled and ready)
+        for button in (self.probe, self.send):
+            button.setEnabled(enabled and ready and self._supports_edit)
         self.pause.setEnabled(self.stop is not None and not self.stop.is_set())
         counts = (getattr(self, "last", None) or {}).get("counts", {})
         historical = selected and self.run.currentData() is not None
@@ -264,6 +316,73 @@ class SubmitController:
     def forget_catalog(self):
         self.catalog = self.gateway = None
         self.model.clear()
+        self.refresh_parameters()
+
+    def change_parameter(self, field):
+        self._values[field] = self.parameters[field].currentData()
+        self.refresh_parameters()
+
+    def run_params(self):
+        return {key: value for key, value in self._values.items() if value != _INHERIT}
+
+    def refresh_parameters(self, *_):
+        model = self.model.currentText()
+        catalog = self.catalog
+        self._supports_edit = True
+        has_model = catalog is not None and model in catalog.models
+        chosen = {key: value for key, value in self.run_params().items() if value is not None}
+        if self.background.isChecked():
+            chosen["background"] = "transparent"
+        options = parameter_options(catalog, model, chosen) if has_model else dict.fromkeys(
+            (*PARAMETER_FIELDS, "background"))
+        self._background_unavailable = options["background"] == []
+        self.background.setText("请求透明背景（模型不支持）" if self._background_unavailable else "请求透明背景")
+        unknown, conflicts = [], []
+        for key, combo in self.parameters.items():
+            current, available = self._values[key], options[key]
+            old = combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("网关默认", None)
+            if key in self._mixed_legacy:
+                combo.addItem("沿用逐图参数", _INHERIT)
+                if current == _INHERIT:
+                    combo.setCurrentIndex(combo.count() - 1)
+            for value in available or []:
+                combo.addItem(str(value), value)
+            if current is not None and current != _INHERIT:
+                if combo.findData(current) < 0:
+                    suffix = "未验证" if available is None else "不兼容"
+                    combo.addItem(f"{current}（{suffix}）", current)
+                    if available is not None:
+                        conflicts.append(PARAMETER_LABELS[key])
+                combo.setCurrentIndex(combo.findData(current))
+            if available is None:
+                unknown.append(PARAMETER_LABELS[key])
+                combo.setToolTip("网关未声明此参数，默认由网关处理。")
+            elif not available:
+                combo.setToolTip("没有适用于当前模型和参数组合的可选值。")
+            else:
+                combo.setToolTip("")
+            combo.blockSignals(old)
+        if options["background"] is None:
+            unknown.append("透明背景")
+        if not has_model:
+            text = "请先刷新并选择模型。"
+        else:
+            self._supports_edit = supports_operation(catalog, model, "edit") is not False
+            notes = []
+            if not self._supports_edit:
+                notes.append("该模型不支持原图编辑，请改选模型。")
+            if self._background_unavailable and self.background.isChecked():
+                conflicts.append("透明背景")
+            if conflicts:
+                notes.append("请重新选择：" + "、".join(conflicts) + "。")
+            if unknown:
+                notes.append("能力未验证：" + "、".join(unknown) + "。可先试跑一项。")
+            if self.background.isChecked() and not self._background_unavailable:
+                notes.append("透明效果以回图检测为准。")
+            text = " ".join(notes) or "下拉选项根据当前模型的能力声明显示。"
+        self.capability_note.setText(text)
         self.invalidate_check()
 
     def gateway_address_changed(self):
@@ -299,6 +418,7 @@ class SubmitController:
         self.update_buttons()
 
     def discover(self):
+        last_model = self.model.currentText()
         self.forget_catalog()
         endpoint = self.endpoint.text().strip()
         try:
@@ -316,8 +436,13 @@ class SubmitController:
 
         def update(catalog):
             self.gateway, self.catalog = gateway, catalog
+            previous = self.model.blockSignals(True)
             for model in catalog.models:
                 self.model.addItem(model)
+            if last_model in catalog.models:
+                self.model.setCurrentText(last_model)
+            self.model.blockSignals(previous)
+            self.refresh_parameters()
             if catalog.source == "codex_plus_plus":
                 message = (f"已从 Codex++ 读取 {len(catalog.models)} 个生图模型。实际出图使用的模型可在 Codex++ 请求日志核对。"
                            if catalog.models else "Codex++ 当前供应商池没有可选生图模型，请核对「Agent 接入」的配置。")
@@ -458,26 +583,39 @@ class SubmitController:
         lines = []
         for row in preview["checks"]:
             name = FIELDS.get(row["field"], row["field"])
+            note = {
+                "jpeg_has_no_alpha": " · JPEG 不支持透明通道",
+                "no_compatible_transparent_format": " · 模型没有声明兼容的透明格式",
+            }.get(row.get("reason"), "")
             lines.append(f'{row["id"]} · {name} · {states[row["state"]]} · '
                          f'当前 {row.get("value") if row.get("value") is not None else "未指定"} · '
-                         f'声明 {row.get("declared") if row.get("declared") is not None else "无"}')
+                         f'声明 {row.get("declared") if row.get("declared") is not None else "无"}' + note)
         if preview["probed_ids"]:
             lines.insert(0, '正式提交仍会发送已试跑任务：' + '、'.join(preview["probed_ids"]))
         return '\n'.join(lines)
+
+    @staticmethod
+    def effective_summary(preview):
+        values = preview.get("effective_parameters", [])
+        if len(values) > 1:
+            return "各任务沿用不同参数，详情见检查结果。"
+        if not values:
+            return ""
+        return "　".join(f"{PARAMETER_LABELS[key]}：{values[0].get(key, '网关默认')}" for key in PARAMETER_FIELDS)
 
     def preview(self, sending):
         selected = self.batch.currentData()
         model, background = self.settings()
         try:
             preview = preview_run(selected[0], self.selected_ids(), self.gateway.endpoint,
-                                  self.catalog, model, background, self.limit.value())
+                                  self.catalog, model, background, self.limit.value(), run_params=self.run_params())
         except (OSError, ValueError, TypeError) as exc:
             self.status.setText(str(exc))
             return
         self.details.setPlainText(self.check_lines(preview))
         self.details.setVisible(True)
         if preview["conflicts"]:
-            self.status.setText("网关声明存在参数冲突。请检查下方明细。")
+            self.status.setText("当前设置存在参数冲突。请检查下方明细。")
             return
         unknown = "\n部分能力网关未声明，详情见检查结果。" if preview["unknown"] else ""
         probe = ("\n已试跑任务会再次发送：" + '、'.join(preview["probed_ids"])) if preview["probed_ids"] else ""
@@ -489,6 +627,7 @@ class SubmitController:
         background_label = "透明" if background == "transparent" else "模型默认"
         answer = QMessageBox.question(self.page, "确认发送", f"原图将发送至 {preview['endpoint']}\n"
                                       f"模型：{model}　背景：{background_label}\n"
+                                      f"{self.effective_summary(preview)}\n"
                                       f"任务：{preview['task_count']}　预计图片：{preview['expected_images']}\n"
                                       f"并发：{preview['initial_concurrency']} 起步，上限 {preview['max_concurrency']}"
                                       + route + unknown + probe,
@@ -521,7 +660,9 @@ class SubmitController:
                        "mixed": "只有部分回图含透明像素", "unknown": "结果待核查"}[record["outcome"]]
             self.status.setText(f"试跑 {task_id}：{outcome}。")
 
-        self.busy_job(lambda stop: probe_task(selected, task_id, gateway, catalog, model, background), result)
+        params = self.run_params()
+        self.busy_job(lambda stop: probe_task(selected, task_id, gateway, catalog, model, background,
+                                             run_params=params), result)
 
     def pause_current(self):
         if self.stop:
