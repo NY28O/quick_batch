@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from batch_image.catalog_workspace import (
     discover_source_images, filter_source_images, list_presets, make_thumbnail, save_preset,
 )
-from batch_image.workbench import create_candidate_snapshot
+from batch_image.workbench import compose_preset_prompt, create_candidate_snapshot
 
 
 _PAGE_SIZE = 48
@@ -127,6 +127,12 @@ class PreparePanel(QWidget):
         self.prompt.setMaximumHeight(120)
         self.prompt.textChanged.connect(self._prompt_changed)
         form.addRow("批量提示词", self.prompt)
+        self.image_prompt = QPlainTextEdit()
+        self.image_prompt.setPlaceholderText("可选，追加到每张图的默认提示词")
+        self.image_prompt.setMinimumHeight(62)
+        self.image_prompt.setMaximumHeight(86)
+        self.image_prompt.textChanged.connect(self._prompt_changed)
+        form.addRow("逐图模板", self.image_prompt)
         self.size = self._parameter(("auto", "1024x1024", "1536x1024", "1024x1536"))
         self.quality = self._parameter(("auto", "low", "medium", "high"))
         self.format = self._parameter(("png", "jpeg", "webp"))
@@ -138,7 +144,7 @@ class PreparePanel(QWidget):
         form.addRow("每图输出数", self.amount)
 
         self.override = QPlainTextEdit()
-        self.override.setPlaceholderText("留空时使用批量提示词")
+        self.override.setPlaceholderText("留空时使用批量提示词和逐图模板")
         self.override.setMinimumHeight(66)
         self.override.setMaximumHeight(100)
         self.override.textChanged.connect(self._set_override)
@@ -326,13 +332,21 @@ class PreparePanel(QWidget):
         item = self.images.currentItem()
         return item.data(_USER) if item else None
 
+    def _default_prompt(self):
+        return compose_preset_prompt(self.prompt.toPlainText(), self.image_prompt.toPlainText())
+
+    def _show_default_in_editor(self):
+        task_id = self._current_id()
+        inherited = self._default_prompt() if self.image_prompt.toPlainText().strip() else ""
+        self.override.blockSignals(True)
+        self.override.setPlainText(self.overrides.get(task_id, inherited) if task_id is not None else "")
+        self.override.blockSignals(False)
+
     def _show_override(self, item, *_):
         self.detail.setText(item.text() if item else "选择列表中的一张图片")
         self.override.setEnabled(item is not None)
-        self.override.blockSignals(True)
-        self.override.setPlainText(self.overrides.get(self._current_id(), ""))
-        self.override.blockSignals(False)
-        self._prompt_changed()
+        self._show_default_in_editor()
+        self._update_prompt_preview()
 
     def _set_override(self):
         task_id = self._current_id()
@@ -342,11 +356,17 @@ class PreparePanel(QWidget):
                 self.overrides[task_id] = value
             else:
                 self.overrides.pop(task_id, None)
-        self._prompt_changed()
+        self._update_prompt_preview()
 
     def _prompt_changed(self):
-        if self._current_id() is not None:
-            self.final_prompt.setPlainText(self.overrides.get(self._current_id(), self.prompt.toPlainText()))
+        if self._current_id() not in self.overrides:
+            self._show_default_in_editor()
+        self._update_prompt_preview()
+
+    def _update_prompt_preview(self):
+        task_id = self._current_id()
+        if task_id is not None:
+            self.final_prompt.setPlainText(self.overrides.get(task_id, self._default_prompt()))
         else:
             self.final_prompt.clear()
         self._update_actions()
@@ -359,7 +379,7 @@ class PreparePanel(QWidget):
         self.pick_filtered.setEnabled(bool(self.filtered) and not self._busy)
         self.clear.setEnabled(bool(self.checked) and not self._busy)
         self.freeze.setEnabled(bool(self.checked) and not self._busy
-                               and (prompt_ready or self.checked.issubset(self.overrides)))
+                               and (bool(self._default_prompt().strip()) or self.checked.issubset(self.overrides)))
         self.save.setEnabled(self._active_preset is not None and prompt_ready and not self._preset_busy)
         self.save_as.setEnabled(prompt_ready and not self._preset_busy)
 
@@ -380,6 +400,7 @@ class PreparePanel(QWidget):
         self._active_preset = preset
         if preset is not None:
             self.prompt.setPlainText(preset["prompt"])
+            self.image_prompt.setPlainText(preset.get("image_prompt", ""))
             params = dict(preset["params"])
             for key, field in (("size", self.size), ("quality", self.quality), ("output_format", self.format)):
                 value = params.pop(key, None)
@@ -397,6 +418,8 @@ class PreparePanel(QWidget):
                 params[key] = value
         params["n"] = self.amount.value()
         result = {"prompt": self.prompt.toPlainText(), "params": params}
+        if self.image_prompt.toPlainText().strip():
+            result["image_prompt"] = self.image_prompt.toPlainText()
         if name is not None:
             result["name"] = name
         return result

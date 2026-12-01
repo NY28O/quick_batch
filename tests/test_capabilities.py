@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -77,6 +78,56 @@ class CapabilityTests(unittest.TestCase):
         self.data = {'message': 'not a model list'}
         with self.assertRaisesRegex(ValueError, '模型列表'):
             self.gateway.discover()
+
+    def test_local_codex_uses_enabled_image_routes_separately_from_chat_catalog(self):
+        self.data = {'data': [{'id': 'chat-main'}, {'id': 'gpt-image-listed', 'capabilities': {
+            'operations': ['edit'], 'background': ['transparent'],
+        }}, {'id': 'minimax-h3-image-excluded'}, {'id': 'gpt-image-chat-only', 'capabilities': {
+            'operations': ['chat'],
+        }}], 'max_concurrency': 7}
+        self.write_codex_routes()
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            catalog = self.codex_gateway().discover()
+        self.assertEqual(list(catalog.models), ['gpt-image-2.5-sunburst', 'mai-image-2.7', 'gpt-image-listed'])
+        self.assertEqual(catalog.source, 'codex_plus_plus')
+        self.assertEqual(catalog.max_concurrency, 7)
+        status = check_parameters(catalog, 'gpt-image-listed', 'edit', {'background': 'transparent'})
+        self.assertEqual(next(row['state'] for row in status if row['field'] == 'background'), 'supported')
+        status = check_parameters(catalog, 'mai-image-2.7', 'edit', {'background': 'transparent'})
+        self.assertEqual({row['state'] for row in status}, {'unknown'})
+        self.assertEqual(self.calls, [('/gw/codex/v1/models', 'Bearer test-key')])
+
+    def test_codex_routes_never_fall_back_to_chat_or_another_binding(self):
+        self.data = {'data': [{'id': 'chat-main'}]}
+        self.write_codex_routes(binding_token='other-key')
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            with self.assertRaisesRegex(ValueError, '桌面配置.*密钥'):
+                self.codex_gateway().discover()
+            self.write_codex_routes(provider_list='chat-only')
+            catalog = self.codex_gateway().discover()
+        self.assertEqual(catalog.source, 'codex_plus_plus')
+        self.assertEqual(catalog.models, {})
+
+    def test_normal_gateways_never_read_codex_routes(self):
+        with patch('pathlib.Path.home', side_effect=AssertionError('普通网关不应读取 Codex++ 配置')):
+            self.assertIn('only-name', self.gateway.discover().models)
+
+    def codex_gateway(self):
+        return Gateway(self.gateway.endpoint.removesuffix('/v1') + '/gw/codex/v1', 'test-key')
+
+    def write_codex_routes(self, *, binding_token='test-key', provider_list=None):
+        def supplier(relay_id, enabled, names):
+            return {'enabled': enabled, 'relay': {'id': relay_id, 'modelList': names}}
+
+        config = Path(self.cwd.name) / '.codex-session-delete' / 'gateway.json'
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(json.dumps({
+            'bindings': {'codex': {'enabled': True, 'token': binding_token, 'poolExclude': ['excluded']}},
+            'providers': [supplier('main', True, provider_list if provider_list is not None else
+                                   'chat-main\ngpt-image-2.5-sunburst\nmai-image-2.7\ngpt-image-listed\nmai-image-2.7\ngpt-image-chat-only'),
+                          supplier('excluded', True, 'minimax-h3-image-excluded'),
+                          supplier('disabled', False, 'doubao-seedream-5-5-261028')],
+        }), encoding='utf-8')
 
     def test_checks_known_values_and_defaults_without_assuming_missing_fields(self):
         catalog = self.gateway.discover()

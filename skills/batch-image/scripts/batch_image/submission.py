@@ -61,6 +61,8 @@ def probe_task(batch_dir, task_id, gateway, catalog, model, background):
     batch_dir = _checked(Path(batch_dir))
     _choices(model, background, 1)
     with batch_operation(batch_dir):
+        if catalog.source == "codex_plus_plus":
+            catalog = gateway.discover()
         candidate = load_candidate_snapshot(batch_dir)
         row, = _verify(candidate, [task_id])
         task = _task(candidate, row, model, background)

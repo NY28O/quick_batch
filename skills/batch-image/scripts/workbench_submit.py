@@ -261,7 +261,12 @@ class SubmitController:
             self.gateway, self.catalog = gateway, catalog
             for model in catalog.models:
                 self.model.addItem(model)
-            self.status.setText(f"已读取 {len(catalog.models)} 个模型。" if catalog.models else "网关未返回可选模型，请刷新。")
+            if catalog.source == "codex_plus_plus":
+                message = (f"已从 Codex++ 读取 {len(catalog.models)} 个生图模型。实际出图使用的模型可在 Codex++ 请求日志核对。"
+                           if catalog.models else "Codex++ 当前供应商池没有可选生图模型，请核对「Agent 接入」的配置。")
+            else:
+                message = f"已读取 {len(catalog.models)} 个模型。" if catalog.models else "网关未返回可选模型，请刷新。"
+            self.status.setText(message)
 
         self.busy_job(lambda stop: gateway.discover(), update)
 
@@ -300,6 +305,8 @@ class SubmitController:
             return
         unknown = "\n部分能力网关未声明，详情见检查结果。" if preview["unknown"] else ""
         probe = ("\n已试跑任务会再次发送：" + '、'.join(preview["probed_ids"])) if preview["probed_ids"] else ""
+        route = ("\n这是请求的模型名，实际出图使用的模型以 Codex++ 请求日志为准。"
+                 if self.catalog.source == "codex_plus_plus" else "")
         self.status.setText("能力检查完成。" + unknown.strip())
         if not sending:
             return
@@ -308,7 +315,7 @@ class SubmitController:
                                       f"模型：{model}　背景：{background_label}\n"
                                       f"任务：{preview['task_count']}　预计图片：{preview['expected_images']}\n"
                                       f"并发：{preview['initial_concurrency']} 起步，上限 {preview['max_concurrency']}"
-                                      + unknown + probe,
+                                      + route + unknown + probe,
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                       QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:

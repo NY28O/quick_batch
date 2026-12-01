@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .manifest import RESERVED, TASK_ID, read_json, read_source, sha
+from .preset_defaults import WARM_HOME_PRESET
 from .workbench import _checked, _params, _relative, _write
 
 
@@ -87,31 +88,38 @@ def _named_preset(preset: dict) -> dict:
         raise ValueError("预设名称须为 1 至 80 个字符")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("保存预设前请填写批量提示词")
-    return {"name": name.strip(), "prompt": prompt, "params": _params(preset.get("params", {}))}
+    image_prompt = preset.get("image_prompt", "")
+    if not isinstance(image_prompt, str):
+        raise ValueError("逐图提示词模板须为文本")
+    row = {"name": name.strip(), "prompt": prompt, "params": _params(preset.get("params", {}))}
+    if image_prompt.strip():
+        row["image_prompt"] = image_prompt
+    return row
 
 
 def list_presets(workspace: Path) -> list[dict]:
     path = _checked(Path(workspace) / "presets", missing_ok=True)
-    if not path.exists():
-        return []
-    rows = []
+    default = _named_preset(WARM_HOME_PRESET)
+    rows = {default["name"].casefold(): default}
     for item in path.glob("*.json"):
         try:
             preset = _named_preset(read_json(_checked(item)))
             if item == _preset_path(path.parent, preset["name"]):
-                rows.append(preset)
+                rows[preset["name"].casefold()] = preset
         except (OSError, ValueError, RecursionError):
             continue
-    return sorted(rows, key=lambda row: row["name"].casefold())
+    return [rows[key] for key in sorted(rows)]
 
 
 def save_preset(workspace: Path, preset: dict, *, replace: bool = False) -> dict:
     row = _named_preset(preset)
-    path = _preset_path(workspace, row["name"])
+    path = _checked(_preset_path(workspace, row["name"]), missing_ok=True)
+    builtin = row["name"].casefold() == WARM_HOME_PRESET["name"].casefold()
+    exists = path.is_file()
     if replace:
-        if not _checked(path, missing_ok=True).is_file():
+        if not exists and not builtin:
             raise ValueError("该预设已经不存在，请另存为新预设")
-    elif _checked(path, missing_ok=True).exists():
+    elif builtin or path.exists():
         raise ValueError("已有同名预设，请使用保存修改或更换名称")
-    _write(path, row, once=not replace)
+    _write(path, row, once=not exists)
     return row

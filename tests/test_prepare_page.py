@@ -51,7 +51,7 @@ class PrepareCatalogTest(PrepareFixture):
         self.assertTrue(make_thumbnail(self.source, images[-1]).startswith(b"\x89PNG"))
 
     def test_save_edit_and_copy_preset_and_exclude_run_parameters(self):
-        self.assertEqual(list_presets(self.workspace), [])
+        self.assertEqual([row["name"] for row in list_presets(self.workspace)], ["温暖家居"])
         self.assertFalse(self.workspace.exists())
         preset = {"name": "家具", "prompt": "原提示词", "params": {
             "n": 2, "size": "auto", "model": "ignored", "background": "transparent", "concurrency": 4},
@@ -61,8 +61,25 @@ class PrepareCatalogTest(PrepareFixture):
             save_preset(self.workspace, preset)
         save_preset(self.workspace, {**preset, "name": "家具副本"})
         save_preset(self.workspace, {**preset, "prompt": "更新内容"}, replace=True)
-        self.assertEqual({row["name"]: row["prompt"] for row in list_presets(self.workspace)},
+        self.assertEqual({row["name"]: row["prompt"] for row in list_presets(self.workspace)
+                          if row["name"] != "温暖家居"},
                          {"家具": "更新内容", "家具副本": "原提示词"})
+
+    def test_warm_home_is_editable_without_changing_other_workspaces(self):
+        preset, = list_presets(self.workspace)
+        self.assertEqual(preset["name"], "温暖家居")
+        self.assertIn("水彩绘本", preset["prompt"])
+        self.assertIn("alpha=0", preset["prompt"])
+        self.assertIn("本款配色", preset["image_prompt"])
+        self.assertIn("内部设计", preset["image_prompt"])
+        self.assertNotIn("{", preset["prompt"] + preset["image_prompt"])
+        self.assertFalse(self.workspace.exists())
+        with self.assertRaises(ValueError):
+            save_preset(self.workspace, preset)
+        revised = {**preset, "image_prompt": "本款配色：浅栗色。"}
+        self.assertEqual(save_preset(self.workspace, revised, replace=True), revised)
+        self.assertEqual(list_presets(self.workspace), [revised])
+        self.assertEqual(list_presets(self.root / "other"), [preset])
 
 
 @unittest.skipIf(QApplication is None, "请安装桌面依赖")
@@ -71,13 +88,18 @@ class PreparePageTest(PrepareFixture):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def close_window(self, window):
+        window.close()
+        self.assertTrue(window.pool.waitForDone(5000))
+        self.app.processEvents()
+
     def test_folder_filter_checked_rows_and_edit_prompt_freeze_offline(self):
         from PySide6.QtTest import QSignalSpy
         from workbench_prepare import PreparePanel, build_prepare
         from workbench_ui import WorkbenchWindow
 
         window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
-        self.addCleanup(window.close)
+        self.addCleanup(self.close_window, window)
         panel = window.pages["prepare"].findChild(PreparePanel)
         with patch.object(socket, "getaddrinfo", side_effect=AssertionError("冻结不得联网")), \
                 patch("workbench_prepare.QFileDialog.getExistingDirectory", return_value=str(self.source)):
@@ -109,24 +131,59 @@ class PreparePageTest(PrepareFixture):
             "quality": "custom", "n": 3,
         }})
         window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
-        self.addCleanup(window.close)
+        self.addCleanup(self.close_window, window)
         window.show()
         panel = window.pages["prepare"].findChild(PreparePanel)
-        self.wait_until(lambda: panel.presets.count() == 2)
-        panel.presets.setCurrentIndex(1)
+        self.wait_until(lambda: panel.presets.findText("原预设") >= 0)
+        panel.presets.setCurrentIndex(panel.presets.findText("原预设"))
         self.assertEqual(panel.prompt.toPlainText(), "初始提示词")
         self.assertEqual(panel.quality.currentText(), "custom")
         self.assertEqual(panel.amount.value(), 3)
         panel.prompt.setPlainText("副本提示词")
         with patch("workbench_prepare.QInputDialog.getText", return_value=("副本", True)):
             panel.save_as.click()
-            self.wait_until(lambda: panel.presets.count() == 3)
+            self.wait_until(lambda: panel.presets.findText("副本") >= 0)
         panel.presets.setCurrentIndex(panel.presets.findText("原预设"))
         panel.prompt.setPlainText("更新提示词")
         panel.save.click()
         self.wait_until(lambda: panel.status.text() == "已保存预设：原预设")
-        self.assertEqual({row["name"]: row["prompt"] for row in list_presets(self.workspace)},
+        self.assertEqual({row["name"]: row["prompt"] for row in list_presets(self.workspace)
+                          if row["name"] != "温暖家居"},
                          {"原预设": "更新提示词", "副本": "副本提示词"})
+
+    def test_warm_home_freezes_generated_defaults_and_manual_per_image_override(self):
+        from PySide6.QtTest import QSignalSpy
+        from workbench_prepare import PreparePanel, build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        window.show()
+        panel = window.pages["prepare"].findChild(PreparePanel)
+        self.wait_until(lambda: panel.presets.findText("温暖家居") >= 0)
+        panel.presets.setCurrentIndex(panel.presets.findText("温暖家居"))
+        batch_prompt = panel.prompt.toPlainText()
+        self.assertIn("水彩绘本", batch_prompt)
+        self.assertIn("内部设计", panel.image_prompt.toPlainText())
+        panel.image_prompt.setPlainText("本款配色：浅棕，少量墨绿点色。")
+        with patch("workbench_prepare.QFileDialog.getExistingDirectory", return_value=str(self.source)):
+            panel.open_library.click()
+            self.wait_until(lambda: panel.images.count() == 4)
+        for index in (0, 1):
+            panel.images.item(index).setCheckState(Qt.CheckState.Checked)
+        panel.images.setCurrentRow(1)
+        inherited = panel.final_prompt.toPlainText()
+        self.assertEqual(inherited, batch_prompt + "\n\n本款配色：浅棕，少量墨绿点色。")
+        self.assertEqual(panel.override.toPlainText(), inherited)
+        panel.images.setCurrentRow(0)
+        panel.override.setPlainText(batch_prompt + "\n\n本款配色：陶红。")
+        spy = QSignalSpy(panel.batch_frozen)
+        panel.freeze.click()
+        self.wait_until(lambda: spy.count() == 1)
+        candidate = load_candidate_snapshot(spy.at(0)[0])
+        self.assertEqual([row["prompt"] for row in candidate["selected"]],
+                         [batch_prompt + "\n\n本款配色：陶红。", inherited])
+        self.assertNotIn("image_prompt", candidate["selected"][1]["params"])
 
     def wait_until(self, predicate):
         from PySide6.QtTest import QTest

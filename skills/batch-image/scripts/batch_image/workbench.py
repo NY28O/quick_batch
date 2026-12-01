@@ -118,6 +118,16 @@ def _params(value) -> dict:
             if key not in _RUNTIME_KEYS and key != "prompt"}
 
 
+def compose_preset_prompt(batch_prompt: str, image_prompt: str = "") -> str:
+    if not isinstance(batch_prompt, str) or not isinstance(image_prompt, str):
+        raise ValueError("批量提示词和逐图模板须为文本")
+    if not image_prompt.strip():
+        return batch_prompt
+    if not batch_prompt.strip():
+        return image_prompt
+    return batch_prompt.rstrip() + "\n\n" + image_prompt.lstrip()
+
+
 def _source(path: Path, task: dict) -> tuple[Path, bytes]:
     try:
         source = _checked(path / _relative(task["path"]))
@@ -139,10 +149,11 @@ def create_candidate_snapshot(source_dir: Path, selected: list[dict], preset: di
 
     preset = _object(preset, "预设")
     frozen_preset = {
-        key: preset[key] for key in ("name", "prompt") if key in preset
+        key: preset[key] for key in ("name", "prompt", "image_prompt") if key in preset
     }
+    default_prompt = compose_preset_prompt(preset.get("prompt", ""), preset.get("image_prompt", ""))
     # 兼容平铺预设，落盘统一为显式参数对象。
-    defaults = _params({key: val for key, val in preset.items() if key not in {"name", "params"}})
+    defaults = _params({key: val for key, val in preset.items() if key not in {*frozen_preset, "params"}})
     defaults.update(_params(preset.get("params", {})))
     frozen_preset["params"] = defaults
     rows, seen = [], set()
@@ -154,7 +165,7 @@ def create_candidate_snapshot(source_dir: Path, selected: list[dict], preset: di
                 or task_id.lower() in seen):
             raise ValueError(f"候选任务 ID 无效或重复：{task_id}")
         seen.add(task_id.lower())
-        prompt = task.get("prompt", preset.get("prompt"))
+        prompt = task.get("prompt", default_prompt)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(f"候选任务没有有效提示词：{task_id}")
         params = {**defaults, **_params(task.get("params", {}))}

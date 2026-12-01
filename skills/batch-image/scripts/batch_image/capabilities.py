@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import hmac
 import io
 import json
 from pathlib import Path
+import re
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 
 from PIL import Image
@@ -20,6 +23,7 @@ from .manifest import canonical
 class Catalog:
     models: dict[str, dict]
     max_concurrency: int | None = None
+    source: str = "gateway"
 
 
 def _json(body: bytes):
@@ -29,7 +33,12 @@ def _json(body: bytes):
         raise ValueError("网关返回的 JSON 无效") from exc
 
 
-def _model_rows(payload):
+def _image_operations(row):
+    capabilities = row.get("capabilities")
+    return capabilities.get("operations") if isinstance(capabilities, dict) else None
+
+
+def _model_rows(payload, *, include_non_image=False):
     rows = payload.get("data") if isinstance(payload, dict) else None
     if rows is None and isinstance(payload, dict):
         rows = payload.get("models")
@@ -40,13 +49,69 @@ def _model_rows(payload):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
             continue
         model_id = row["id"]
-        capabilities = row.get("capabilities")
-        operations = capabilities.get("operations") if isinstance(capabilities, dict) else None
-        if isinstance(operations, list) and not {"generate", "edit"}.intersection(
-            value for value in operations if isinstance(value, str)
+        operations = _image_operations(row)
+        if not include_non_image and isinstance(operations, list) and not any(
+            name in operations for name in ("edit", "generate")
         ):
             continue
         models.setdefault(model_id, row)
+    return models
+
+
+_CODEX_IMAGE_FAMILY = re.compile(
+    r"(?:gpt-image-|mai-image-|minimax-h[0-9]+-image(?:-|$)|doubao-seedream-)", re.IGNORECASE,
+)
+_CODEX_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_CODEX_CONFIG_LIMIT = 8 * 1024 * 1024
+
+
+def _is_local_codex_gateway(endpoint: str) -> bool:
+    url = urlsplit(endpoint)
+    return url.hostname in {"localhost", "127.0.0.1", "::1"} and url.path == "/gw/codex/v1"
+
+
+def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, dict]:
+    """从 Codex++ 当前启用的供应商池读取生图候选；不把聊天目录当作生图目录。"""
+    path = Path.home() / ".codex-session-delete" / "gateway.json"
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(_CODEX_CONFIG_LIMIT + 1)
+        if len(data) > _CODEX_CONFIG_LIMIT:
+            raise ValueError("配置文件过大")
+        config = json.loads(data)
+        binding = config["bindings"]["codex"]
+        providers = config["providers"]
+        excluded = binding.get("poolExclude", [])
+        if not isinstance(providers, list) or not isinstance(excluded, list):
+            raise ValueError("供应商池格式无效")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise ValueError("无法读取 Codex++ 生图配置，请在 Codex++ 中确认已应用网关模式") from None
+
+    if binding.get("enabled") is not True:
+        raise ValueError("Codex++ 的 Codex 客户端未启用网关模式")
+    token = binding.get("token")
+    if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), api_key.encode("utf-8")):
+        raise ValueError("Codex++ 桌面配置与当前网关密钥不匹配，请刷新或重新应用网关模式")
+
+    models = {}
+    for entry in providers:
+        if not isinstance(entry, dict) or entry.get("enabled") is not True:
+            continue
+        relay = entry.get("relay")
+        if not isinstance(relay, dict) or not relay.get("id") or relay["id"] in excluded:
+            continue
+        entries = relay.get("modelList")
+        if not isinstance(entries, str):
+            continue
+        for model_id in re.split(r"[\s,;]+", entries):
+            if not _CODEX_MODEL_ID.fullmatch(model_id):
+                continue
+            row = advertised.get(model_id, {})
+            operations = _image_operations(row)
+            image_model = (any(name in operations for name in ("edit", "generate"))
+                           if isinstance(operations, list) else _CODEX_IMAGE_FAMILY.match(model_id))
+            if image_model:
+                models.setdefault(model_id, row or {"id": model_id})
     return models
 
 
@@ -75,10 +140,14 @@ class Gateway:
         if len(body) > 2 * 1024 * 1024:
             raise ValueError("网关模型列表过大")
         payload = _json(body)
-        models = _model_rows(payload)
+        is_codex = _is_local_codex_gateway(self.endpoint)
+        models = _model_rows(payload, include_non_image=is_codex)
         limit = payload.get("max_concurrency") if isinstance(payload, dict) else None
         if type(limit) is not int or limit < 1:
             limit = None
+        if is_codex:
+            return Catalog(models=_codex_image_rows(self.api_key, models), max_concurrency=limit,
+                           source="codex_plus_plus")
         return Catalog(models=models, max_concurrency=limit)
 
     def probe(self, task: dict) -> dict:
