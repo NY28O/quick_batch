@@ -28,6 +28,8 @@ EXPLICIT_RATE_LIMIT_CODES = {
     "rate_limit_exceeded", "rate_limited", "too_many_requests", "request_rate_limit_exceeded",
     "concurrency_limit_exceeded", "concurrent_requests_limit_exceeded", "requests_per_minute_exceeded",
 }
+BACKGROUND_REJECTION_CODE = "tokenhub_image_background_unsupported"
+PARAMETER_REJECTED = "parameter_rejected"
 RATE_LIMIT_WINDOW = 60
 _gateway_guard = Lock()
 _active_gateways = set()
@@ -151,7 +153,8 @@ def make_request(task):
     return provider.prepare(task, inputs)
 
 
-def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None, timing=None, attempt=None):
+def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None,
+           on_parameter_halt=None, timing=None, attempt=None):
     if timing is not None:
         timing.request(attempt, "preparing")
     try:
@@ -178,24 +181,70 @@ def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None, timin
         if on_halt is not None and response.status in (401, 403, 429):
             on_halt()
         outcome = process_response(batch, task, response, api_key)
+        if on_parameter_halt is not None and outcome[2] and outcome[2][0] == PARAMETER_REJECTED:
+            on_parameter_halt(outcome[2][1])
     if timing is not None:
         timing.request(attempt, "outputs_finished")
     outcome[1]["_timing"] = (started, http_end, time.perf_counter())
     return outcome
 
 
-def _explicit_rate_limit(body):
+def _error_fields(body):
     if len(body) > 64 * 1024:
-        return False
+        return {}
     try:
         payload = json.loads(body)
     except (ValueError, RecursionError):
-        return False
+        return {}
     error = payload.get("error", payload) if isinstance(payload, dict) else None
-    return isinstance(error, dict) and any(
+    return error if isinstance(error, dict) else {}
+
+
+def _explicit_rate_limit(body):
+    error = _error_fields(body)
+    return any(
         isinstance(value, str) and value.lower() in EXPLICIT_RATE_LIMIT_CODES
         for value in (error.get("code"), error.get("type"))
     )
+
+
+def parameter_rejection(response):
+    if response.status == 400 and _error_fields(response.body).get("code") == BACKGROUND_REJECTION_CODE:
+        return {"reason": PARAMETER_REJECTED, "error_code": BACKGROUND_REJECTION_CODE,
+                "error_message": "当前路由不接受透明背景参数",
+                "action_options": ["use_gateway_default", "change_model"], "halt_scope": "same_config"}
+    return None
+
+
+def _configuration_signature(task):
+    params = {name: value for name, value in task["params"].items() if name != "prompt"}
+    return sha(canonical([task["operation"], params]))
+
+
+class _ParameterHalt:
+    def __init__(self, task_rows):
+        self._lock = Lock()
+        self._rejected = {_configuration_signature(task) for task, row in task_rows
+                          if row["state"] == "failed" and row.get("reason") == PARAMETER_REJECTED
+                          and row.get("error_code") == BACKGROUND_REJECTION_CODE}
+        self.held = False
+
+    def reject(self, signature):
+        with self._lock:
+            self._rejected.add(signature)
+
+    def allows(self, signature):
+        with self._lock:
+            return signature not in self._rejected
+
+    def next_task(self, pending):
+        while pending:
+            task = pending.popleft()
+            signature = _configuration_signature(task)
+            if self.allows(signature):
+                return task, signature
+            self.held = True
+        return None, None
 
 
 def process_response(batch, task, response, api_key):
@@ -207,6 +256,10 @@ def process_response(batch, task, response, api_key):
         if _explicit_rate_limit(response.body):
             result["rate_limit_explicit"] = True
         return "uncertain", {**result, "reason": "rate_limited"}, ("rate_limit", response.retry_after)
+    rejection = parameter_rejection(response)
+    if rejection is not None:
+        signature = _configuration_signature(task)
+        return "failed", {**result, **rejection, "rejected_config": signature}, (PARAMETER_REJECTED, signature)
     if not 200 <= response.status < 300:
         halt = ("auth", None) if response.status in (401, 403) else None
         if response.status in (400, 401, 403, 404, 413, 415, 422):
@@ -359,7 +412,7 @@ def _load_adaptive_policy(batch, plan, gateway_cap):
             or type(last_limit) not in (int, float) or not 0 <= last_limit < 10 ** 14
             or record.get("state") not in ("ready", "running", "pausing", "paused", "cooldown", "finished")
             or record.get("reason") not in (None, "manual", "rate_limit", "rate_limit_reduced",
-                                            "rate_limit_exhausted", "service_errors", "auth")
+                                            "rate_limit_exhausted", "service_errors", "auth", PARAMETER_REJECTED)
             or not valid_int(record.get("rate_limit_recoveries"), 0, 3)
             or not valid_int(record.get("success_streak"), 0, 7)
             or not valid_int(record.get("service_streak"), 0, 3)):
@@ -431,8 +484,10 @@ def performance_summary(samples, *, configured, cap, elapsed):
 
 def _fixed_schedule(batch, plan, api_key):
     pending, interrupted = deque(), False
-    for task in plan["requests"]:
-        state = batch.get(task)["state"]
+    task_rows = [(task, batch.get(task)) for task in plan["requests"]]
+    parameter_halt = _ParameterHalt(task_rows)
+    for task, row in task_rows:
+        state = row["state"]
         if state == "sending":
             batch.set(task, "uncertain", reason="previous_process_interrupted")
             interrupted = True
@@ -459,17 +514,23 @@ def _fixed_schedule(batch, plan, api_key):
             while pending and not stopping and len(active) < cap:
                 if any(f.done() for f in active):
                     break
-                task = pending.popleft()
+                task, signature = parameter_halt.next_task(pending)
+                if task is None:
+                    break
                 batch.set(task, "sending")
                 attempt = trace.dispatch(task["id"], cap, len(active) + 1)
                 active[pool.submit(submit, batch, task, plan["endpoint"], api_key,
+                                   can_send=lambda sig=signature: parameter_halt.allows(sig),
+                                   on_parameter_halt=parameter_halt.reject,
                                    timing=trace, attempt=attempt)] = (task, attempt)
+            if not active:
+                break
             completed, _ = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
             trace.heartbeat(concurrency=cap)
             for future in completed:
                 task, attempt = active.pop(future)
                 state, details, halt = future.result()
-                if halt:
+                if halt and halt[0] != PARAMETER_REJECTED:
                     stopping = True
                     final_reason = halt[0]
                     if halt[0] == "rate_limit":
@@ -484,13 +545,18 @@ def _fixed_schedule(batch, plan, api_key):
                 if timing is not None:
                     details["elapsed_seconds"] = round(timing[2] - timing[0], 3)
                     samples.append((timing, state, details))
+                if state == "pending":
+                    parameter_halt.held = True
                 batch.set(task, state, **details)
                 trace.result(attempt, state, details)
     if samples:
         summary = performance_summary(samples, configured=plan["concurrency"], cap=cap,
                                       elapsed=time.perf_counter() - started)
         write_json(batch.performance, summary)
-    end_state = "finished" if not pending else ("cooldown" if final_reason == "rate_limit" else "paused")
+    if final_reason is None and parameter_halt.held:
+        final_reason = PARAMETER_REJECTED
+    end_state = ("finished" if not pending and not parameter_halt.held
+                 else "cooldown" if final_reason == "rate_limit" else "paused")
     trace.finish(end_state, concurrency=batch.limits(plan)[0], reason=final_reason, not_before=deadline)
     return batch.status(plan)
 
@@ -516,6 +582,7 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                 pending.append(task)
             rows[task["id"]] = batch.get(task)
         counts = Counter(row["state"] for row in rows.values())
+        parameter_halt = _ParameterHalt((task, rows[task["id"]]) for task in plan["requests"])
         active, samples = {}, []
         halted = Event()
         escalated_in_round = False
@@ -578,7 +645,8 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     if policy.state == "paused":
                         break
                     if not pending:
-                        policy.state, policy.reason, policy.not_before = "finished", None, 0
+                        policy.state, policy.reason, policy.not_before = (
+                            ("paused", PARAMETER_REJECTED, 0) if parameter_halt.held else ("finished", None, 0))
                         break
                     if policy.state == "cooldown":
                         publish("cooldown", persist=True)
@@ -597,11 +665,14 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                 while pending and not policy.paused and len(active) < policy.current and can_send():
                     if any(future.done() for future in active):
                         break
-                    task = pending.popleft()
+                    task, signature = parameter_halt.next_task(pending)
+                    if task is None:
+                        break
                     row = set_state(task, "sending")
                     attempt = trace.dispatch(task["id"], policy.current, len(active) + 1)
                     active[pool.submit(submit, batch, task, endpoint, api_key,
-                                       can_send=can_send, on_halt=halted.set,
+                                       can_send=lambda sig=signature: can_send() and parameter_halt.allows(sig),
+                                       on_halt=halted.set, on_parameter_halt=parameter_halt.reject,
                                        timing=trace, attempt=attempt)] = (task, attempt)
                     used_cap = max(used_cap, policy.current)
                     publish("submitted", row=row)
@@ -638,6 +709,9 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                         if policy.reason != "manual":
                             policy.state, policy.reason = "paused", "auth"
                             kind = "auth"
+                    elif halt and halt[0] == PARAMETER_REJECTED:
+                        policy.uncertain()
+                        kind = PARAMETER_REJECTED
                     elif state == "done":
                         if not policy.paused and can_send() and policy.success(pending=bool(pending)):
                             kind = "increased"
