@@ -123,7 +123,7 @@ class WorkbenchRun(runner.Batch):
                         owned_dirs=owned_dirs)
 
 
-def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None):
+def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, source_run_id=None):
     batch_dir = _checked(Path(batch_dir))
     if preview["endpoint"] != gateway.endpoint or preview["batch_dir"] != str(batch_dir):
         raise ValueError("批次或网关与已确认的设置不同")
@@ -135,14 +135,22 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None):
             raise ValueError("候选快照已变更，请重新预检")
         if stop_event is not None and stop_event.is_set():
             return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
+        scheduler = {"user_limit": preview["user_limit"], "gateway_limit": preview["gateway_limit"],
+                     "endpoint": preview["endpoint"]}
+        if source_run_id is not None:
+            from .uncertain_review import validate_retry_launch
+
+            validate_retry_launch(batch_dir, source_run_id, preview)
+            scheduler["source_run_id"] = source_run_id
         catalog = gateway.discover()
         refreshed = preview_run(batch_dir, preview["selected_ids"], gateway.endpoint, catalog,
                                 preview["model"], preview["background"], preview["user_limit"])
         if refreshed != preview:
             raise ValueError("网关能力或提交设置已变更，请重新预检")
+        if stop_event is not None and stop_event.is_set():
+            return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
         run = create_run_snapshot(batch_dir, preview["selected_ids"], preview["model"], preview["background"],
-                                  {"user_limit": preview["user_limit"], "gateway_limit": preview["gateway_limit"],
-                                   "endpoint": preview["endpoint"]})
+                                  scheduler)
         batch = WorkbenchRun(batch_dir, run["run_id"])
         plan = {"batch_dir": str(batch.folder), "endpoint": gateway.endpoint, "concurrency": preview["user_limit"],
                 "requests": [_task(candidate, item, run["model"], run["background"])

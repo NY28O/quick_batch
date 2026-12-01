@@ -6,8 +6,8 @@
 2. 为该提交创建并推送同版本的标签，例如：
 
    ```powershell
-   git tag -a v0.4.2 -m "发布 v0.4.2"
-   git push origin v0.4.2
+   git tag -a v0.5.0 -m "发布 v0.5.0"
+   git push origin v0.5.0
    ```
 
 GitHub Actions 会运行回归测试、构建 `BatchImageExport.exe`，并离线确认工作台五个页面都能打开且程序能正常退出。通过后自动创建对应的 Release，附上 EXE 和 `SHA256SUMS.txt`。想先试打包时，在 Actions 手动运行「构建并发布 Windows 工具」即可；手动运行只生成构建产物。

@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from . import provider
 from .manifest import MAX_CONCURRENCY, canonical, read_json, read_source, sha, valid_int
+from .timing import TimingLog
 
 VALID_STATES = {"pending", "sending", "done", "failed", "uncertain", "blocked"}
 SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
@@ -150,7 +151,9 @@ def make_request(task):
     return provider.prepare(task, inputs)
 
 
-def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None):
+def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None, timing=None, attempt=None):
+    if timing is not None:
+        timing.request(attempt, "preparing")
     try:
         prepared = make_request(task)
     except (OSError, TypeError, ValueError):
@@ -158,17 +161,25 @@ def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None):
 
     if can_send is not None and not can_send():
         return "pending", {}, None
+    if timing is not None:
+        timing.request(attempt, "http_started")
     started = time.perf_counter()
     try:
         response = provider.send(endpoint, api_key, prepared, 180)
     except (OSError, ValueError):
         http_end = time.perf_counter()
+        if timing is not None:
+            timing.request(attempt, "http_ended")
         outcome = "uncertain", {"reason": "no_confirmed_response"}, None
     else:
         http_end = time.perf_counter()
+        if timing is not None:
+            timing.request(attempt, "http_ended")
         if on_halt is not None and response.status in (401, 403, 429):
             on_halt()
         outcome = process_response(batch, task, response, api_key)
+    if timing is not None:
+        timing.request(attempt, "outputs_finished")
     outcome[1]["_timing"] = (started, http_end, time.perf_counter())
     return outcome
 
@@ -419,18 +430,27 @@ def performance_summary(samples, *, configured, cap, elapsed):
 
 
 def _fixed_schedule(batch, plan, api_key):
-    pending = deque()
+    pending, interrupted = deque(), False
     for task in plan["requests"]:
         state = batch.get(task)["state"]
         if state == "sending":
             batch.set(task, "uncertain", reason="previous_process_interrupted")
+            interrupted = True
         elif state in ("pending", "blocked"):
             pending.append(task)
     cap, deadline = batch.limits(plan)
     if not pending or deadline > time.time():
+        if interrupted:
+            trace = TimingLog(batch.folder, previously=[batch.get(task) for task in plan["requests"]])
+            trace.start(concurrency=cap, configured_limit=plan["concurrency"])
+            trace.finish("cooldown" if pending else "finished", concurrency=cap,
+                         reason="previous_process_interrupted", not_before=deadline)
         return batch.status(plan)
 
+    trace = TimingLog(batch.folder, previously=[batch.get(task) for task in plan["requests"]])
+    trace.start(concurrency=cap, configured_limit=plan["concurrency"])
     stopping = False
+    final_reason = None
     active = {}
     samples = []
     started = time.perf_counter()
@@ -441,26 +461,37 @@ def _fixed_schedule(batch, plan, api_key):
                     break
                 task = pending.popleft()
                 batch.set(task, "sending")
-                active[pool.submit(submit, batch, task, plan["endpoint"], api_key)] = task
-            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                attempt = trace.dispatch(task["id"], cap, len(active) + 1)
+                active[pool.submit(submit, batch, task, plan["endpoint"], api_key,
+                                   timing=trace, attempt=attempt)] = (task, attempt)
+            completed, _ = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
+            trace.heartbeat(concurrency=cap)
             for future in completed:
-                task = active.pop(future)
+                task, attempt = active.pop(future)
                 state, details, halt = future.result()
                 if halt:
                     stopping = True
+                    final_reason = halt[0]
                     if halt[0] == "rate_limit":
                         deadline = max(deadline, time.time() + retry_wait(halt[1]))
                         # 同一轮收到多条 429 只减半一次，不重发任何接单状态不明的请求。
                         write_json(batch.cooldown, {"not_before": deadline, "concurrency": max(1, cap // 2)})
+                        trace.state("rate_limited", concurrency=max(1, cap // 2), reason="rate_limit",
+                                    previous_concurrency=cap, not_before=deadline)
+                    else:
+                        trace.state(halt[0], concurrency=cap, reason=halt[0])
                 timing = details.pop("_timing", None)
                 if timing is not None:
                     details["elapsed_seconds"] = round(timing[2] - timing[0], 3)
                     samples.append((timing, state, details))
                 batch.set(task, state, **details)
+                trace.result(attempt, state, details)
     if samples:
         summary = performance_summary(samples, configured=plan["concurrency"], cap=cap,
                                       elapsed=time.perf_counter() - started)
         write_json(batch.performance, summary)
+    end_state = "finished" if not pending else ("cooldown" if final_reason == "rate_limit" else "paused")
+    trace.finish(end_state, concurrency=batch.limits(plan)[0], reason=final_reason, not_before=deadline)
     return batch.status(plan)
 
 
@@ -489,6 +520,8 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
         halted = Event()
         escalated_in_round = False
         used_cap = policy.current
+        trace = None
+        last_recorded_concurrency = policy.current
 
         def can_send():
             return not (stop_event.is_set() or halted.is_set())
@@ -502,9 +535,16 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
             return rows[task_id]
 
         def publish(kind, *, row=None, persist=False):
+            nonlocal last_recorded_concurrency
             snapshot = policy.snapshot()
             if persist:
                 write_json(batch.adaptive_policy, snapshot)
+            if trace is not None and kind not in ("started", "submitted", "completed", "finished"):
+                phase = "cooldown" if kind == "cooldown" else ("active" if kind == "resumed" else None)
+                trace.state(kind, concurrency=policy.current, phase=phase, reason=policy.reason,
+                            previous_concurrency=last_recorded_concurrency, not_before=policy.not_before,
+                            in_flight=len(active), task_id=row["id"] if row else None)
+                last_recorded_concurrency = policy.current
             if on_event is not None:
                 if active and policy.paused:
                     snapshot = {**snapshot, "state": "pausing"}
@@ -523,6 +563,11 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
             if policy.state != "cooldown":
                 policy.state, policy.reason = "running", None
         started = time.perf_counter()
+        trace = TimingLog(batch.folder, batch_dir=getattr(batch, "batch_dir", None),
+                          run_id=getattr(batch, "run_id", None), previously=rows.values())
+        phase = "cooldown" if policy.state == "cooldown" else "active"
+        trace.start(concurrency=policy.current, phase=phase, reason=policy.reason,
+                    not_before=policy.not_before, configured_limit=policy.limit)
         publish("started", persist=True)
         with ThreadPoolExecutor(max_workers=policy.limit) as pool:
             while True:
@@ -541,7 +586,8 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                             remaining = policy.not_before - time.time()
                             if remaining <= 0:
                                 break
-                            stop_event.wait(min(remaining, 60))
+                            stop_event.wait(min(remaining, 5))
+                            trace.heartbeat(concurrency=policy.current)
                         if stop_event.is_set():
                             continue
                         policy.clear_pause()
@@ -553,22 +599,26 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                         break
                     task = pending.popleft()
                     row = set_state(task, "sending")
+                    attempt = trace.dispatch(task["id"], policy.current, len(active) + 1)
                     active[pool.submit(submit, batch, task, endpoint, api_key,
-                                       can_send=can_send, on_halt=halted.set)] = task
+                                       can_send=can_send, on_halt=halted.set,
+                                       timing=trace, attempt=attempt)] = (task, attempt)
                     used_cap = max(used_cap, policy.current)
                     publish("submitted", row=row)
                 if not active:
                     continue
                 completed, _ = wait(active, timeout=0.1, return_when=FIRST_COMPLETED)
+                trace.heartbeat(concurrency=policy.current)
                 # 以请求完成顺序判断连续成功或异常，而非 future 集合的迭代顺序。
-                results = [(active.pop(future), *future.result()) for future in completed]
-                results.sort(key=lambda result: result[2].get("_timing", (0, 0, 0))[2])
-                for task, state, details, halt in results:
+                results = [(*active.pop(future), *future.result()) for future in completed]
+                results.sort(key=lambda result: result[3].get("_timing", (0, 0, 0))[2])
+                for task, attempt, state, details, halt in results:
                     timing = details.pop("_timing", None)
                     if timing is not None:
                         details["elapsed_seconds"] = round(timing[2] - timing[0], 3)
                         samples.append((timing, state, details))
                     row = set_state(task, state, **details)
+                    trace.result(attempt, state, details)
                     kind = "completed"
                     if state == "pending":
                         pending.appendleft(task)
@@ -607,6 +657,7 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                                           elapsed=time.perf_counter() - started)
             write_json(batch.performance, summary)
         publish(policy.state, persist=True)
+        trace.finish(policy.state, concurrency=policy.current, reason=policy.reason, not_before=policy.not_before)
         return _adaptive_report(batch, rows.values(), policy)
     finally:
         with _gateway_guard:

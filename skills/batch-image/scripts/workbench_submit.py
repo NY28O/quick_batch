@@ -3,10 +3,12 @@
 import math
 import os
 import time
+from datetime import datetime
 from queue import Empty, SimpleQueue
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
                                QTableWidgetItem, QWidget)
 
@@ -40,10 +42,12 @@ class SubmitController:
         self.busy = False
         self.events = SimpleQueue()
         self.rows = {}
+        self._table_locked = False
         self.unchecked = {}
         self.shown_batch = None
         self.status = QLabel("刷新模型列表后选择本次运行配置。")
         self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.batch = QComboBox()
         self.endpoint = QLineEdit(os.environ.get("BATCH_IMAGE_BASE_URL", ""))
         self.endpoint.setPlaceholderText("生图网关地址（含版本前缀）")
@@ -64,6 +68,10 @@ class SubmitController:
         self.send.setObjectName("primary")
         self.pause = QPushButton("暂停")
         self.resume = QPushButton("继续此运行")
+        self.review_uncertain = QPushButton("检测待核查")
+        self.retry_uncertain = QPushButton("重跑选中的待核查")
+        self.retry_uncertain.setToolTip("在任务列表中用 Ctrl 或 Shift 选中要重跑的待核查行")
+        self.timing = QPushButton("用时记录")
         self.all = QPushButton("全选")
         self.none = QPushButton("全不选")
         self.details = QPlainTextEdit()
@@ -73,9 +81,15 @@ class SubmitController:
         self.tasks = QTableWidget(0, 5)
         self.tasks.setHorizontalHeaderLabels(["发送", "任务", "原图", "状态", "用时或原因"])
         self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tasks.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tasks.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tasks.setCornerButtonEnabled(False)
+        self.tasks.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.tasks.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.tasks.verticalScrollBar().setSingleStep(24)
         self.tasks.horizontalHeader().setStretchLastSection(True)
         self.tasks.itemChanged.connect(self.remember_selection)
+        self.tasks.itemSelectionChanged.connect(self.update_buttons)
         controls = QWidget()
         form = QFormLayout(controls)
         form.setContentsMargins(0, 0, 0, 0)
@@ -90,9 +104,13 @@ class SubmitController:
         for button in (self.all, self.none, self.check, self.probe, self.send):
             actions.addWidget(button)
         actions.addStretch(1)
+        history_actions = QHBoxLayout()
+        history_actions.addWidget(self.status, 1)
+        for button in (self.review_uncertain, self.retry_uncertain, self.timing):
+            history_actions.addWidget(button)
         page.content.addWidget(controls)
         page.content.addLayout(actions)
-        page.content.addWidget(self.status)
+        page.content.addLayout(history_actions)
         page.content.addWidget(self.tasks, 1)
         page.content.addWidget(self.details)
         self.reload.clicked.connect(self.refresh_batches)
@@ -104,6 +122,9 @@ class SubmitController:
         self.probe.clicked.connect(self.probe_selected)
         self.pause.clicked.connect(self.pause_current)
         self.resume.clicked.connect(self.resume_current)
+        self.review_uncertain.clicked.connect(self.inspect_uncertain)
+        self.retry_uncertain.clicked.connect(self.retry_selected_uncertain)
+        self.timing.clicked.connect(self.show_timing)
         self.all.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Checked))
         self.none.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Unchecked))
         for field in (self.endpoint, self.key):
@@ -164,7 +185,9 @@ class SubmitController:
         selected = self.batch.currentData()
         if selected:
             for run in list_workbench_runs(selected[0]):
-                self.run.addItem(f'{run["run_id"][:8]} · {run["model"]}', run["run_id"])
+                source_id = (run.get("scheduler") or {}).get("source_run_id")
+                suffix = f" · 重跑自 {source_id[:8]}" if isinstance(source_id, str) else ""
+                self.run.addItem(f'{run["run_id"][:8]} · {run["model"]}{suffix}', run["run_id"])
         self.run.setCurrentIndex(max(0, self.run.findData(old)))
         self.run.blockSignals(False)
         self.show_run()
@@ -177,6 +200,8 @@ class SubmitController:
             self.tasks.setItem(row, 4, QTableWidgetItem(""))
         selected, run_id = self.batch.currentData(), self.run.currentData()
         self.last = None
+        self.details.clear()
+        self.details.hide()
         if selected and run_id:
             try:
                 self.show_status(run_status(selected[0], run_id))
@@ -189,15 +214,30 @@ class SubmitController:
         selected = self.batch.currentData() is not None
         ready = selected and self.catalog is not None and self.model.currentIndex() >= 0
         for widget in (self.batch, self.reload, self.endpoint, self.key, self.model, self.background,
-                       self.limit, self.run, self.tasks, self.all, self.none):
+                       self.limit, self.run, self.all, self.none):
             widget.setEnabled(enabled)
+        if self._table_locked != self.busy:
+            self._table_locked = self.busy
+            previous = self.tasks.blockSignals(True)
+            try:
+                flags = Qt.ItemFlag.ItemIsEnabled
+                if enabled:
+                    flags |= Qt.ItemFlag.ItemIsUserCheckable
+                for row in self.rows.values():
+                    self.tasks.item(row, 0).setFlags(flags)
+            finally:
+                self.tasks.blockSignals(previous)
         self.fetch.setEnabled(enabled)
         for button in (self.check, self.probe, self.send):
             button.setEnabled(enabled and ready)
         self.pause.setEnabled(self.stop is not None and not self.stop.is_set())
         counts = (getattr(self, "last", None) or {}).get("counts", {})
-        self.resume.setEnabled(enabled and selected and self.run.currentData() is not None
+        historical = selected and self.run.currentData() is not None
+        self.resume.setEnabled(enabled and historical
                                and bool(counts.get("pending") or counts.get("blocked") or counts.get("sending")))
+        self.review_uncertain.setEnabled(enabled and historical and bool(counts.get("uncertain")))
+        self.retry_uncertain.setEnabled(enabled and historical and bool(self.selected_uncertain_ids()))
+        self.timing.setEnabled(enabled and selected)
 
     def mark_tasks(self, state):
         for row in self.rows.values():
@@ -277,6 +317,125 @@ class SubmitController:
     def selected_ids(self):
         return [task_id for task_id, row in self.rows.items()
                 if self.tasks.item(row, 0).checkState() == Qt.CheckState.Checked]
+
+    def selected_uncertain_ids(self):
+        last = getattr(self, "last", None) or {}
+        uncertain = {row["id"] for row in last.get("requests", ()) if row.get("state") == "uncertain"}
+        return [item.text() for index in self.tasks.selectionModel().selectedRows()
+                if (item := self.tasks.item(index.row(), 1)) is not None and item.text() in uncertain]
+
+    def inspect_uncertain(self):
+        from batch_image.uncertain_review import review_uncertain
+
+        batch, run_id = self.batch.currentData()[0], self.run.currentData()
+        self.status.setText("正在检查待核查任务的本地回图…")
+
+        def done(report):
+            self.show_run()
+            self.status.setText(f"已检查 {len(report['rows'])} 项 · 确认成功 {report['promoted']} 项 · "
+                                f"仍待核查 {report['remaining']} 项")
+            self.details.setPlainText("\n".join(
+                f"{row['id']} · {row['message']} · 有效回图 {row['valid_images']}/{row['expected_images']}"
+                for row in report["rows"]))
+            self.details.show()
+
+        self.busy_job(lambda _: review_uncertain(batch, run_id), done)
+
+    def retry_selected_uncertain(self):
+        from batch_image.uncertain_review import execute_uncertain_retry, preview_uncertain_retry
+
+        ids = self.selected_uncertain_ids()
+        if not ids:
+            return
+        batch, run_id = self.batch.currentData()[0], self.run.currentData()
+        try:
+            gateway = self.gateway_config()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.status.setText("正在检查所选待核查任务能否重跑…")
+
+        def confirm(preview):
+            if preview["conflicts"]:
+                self.details.setPlainText(self.check_lines(preview))
+                self.details.show()
+                self.status.setText("重跑配置与当前网关能力冲突，请检查明细。")
+                return
+            message = (f"从原运行 {run_id[:8]} 重跑 {preview['task_count']} 项（预计 {preview['expected_images']} 张）。\n"
+                       f"模型：{preview['model']}\n"
+                       f"{preview['retry_warning']}")
+            answer = QMessageBox.question(self.page, "确认重跑待核查任务", message,
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                self.status.setText("已取消重跑。")
+                return
+            self.status.setText("正在创建独立重跑记录…")
+            self.busy_job(lambda stop: execute_uncertain_retry(batch, preview, gateway, stop_event=stop,
+                                                               on_event=self.events.put),
+                          self.run_finished, pausable=True)
+
+        self.busy_job(lambda _: preview_uncertain_retry(batch, run_id, ids, gateway), confirm)
+
+    @staticmethod
+    def timing_lines(title, record):
+        if record is None:
+            return f"{title}：没有用时记录。"
+        if record.get("coverage") == "missing":
+            return f"{title}：有历史运行，但没有可用的计时。"
+        if record.get("coverage") == "legacy":
+            recent = record.get("legacy_performance") or {}
+            wall = recent.get("wall_seconds")
+            saved = recent.get("saved_images")
+            detail = f"\n旧版最近一次调度：{wall:.2f} 秒" if isinstance(wall, (int, float)) else ""
+            if isinstance(saved, int):
+                detail += f" · 保存 {saved} 张"
+            return f"{title}：旧版只留有部分记录，无法计算完整历时和单张平均。{detail}"
+        def stamp(value):
+            if not value:
+                return "未记录"
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+        lines = [title, f"开始：{stamp(record.get('started_at'))}　结束：{stamp(record.get('ended_at'))}"]
+        if record.get("coverage") == "partial":
+            lines.append("仅统计已记录时段；部分旧运行或早期时段缺少计时。")
+        for label, field in (("单张平均用时", "avg_image_seconds"), ("总历时", "elapsed_seconds"),
+                             ("实际运行", "active_seconds"), ("暂停等待", "paused_seconds"),
+                             ("限流冷却", "cooldown_seconds"), ("运行之间间隔", "idle_seconds"),
+                             ("无法细分的间隔", "unobserved_seconds")):
+            value = record.get(field)
+            if field in record:
+                lines.append(f"{label}：{value:.2f} 秒" if isinstance(value, (int, float)) else f"{label}：未记录")
+        lines.append(f"已保存 {record.get('output_images', 0)} 张图，计入平均 {record.get('timed_output_images', 0)} 张。")
+        if record.get("avg_image_basis"):
+            lines.append(record["avg_image_basis"])
+        return "\n".join(lines)
+
+    def show_timing(self):
+        from batch_image.timing import read_batch_timing, read_run_timing
+
+        batch, run_id = self.batch.currentData()[0], self.run.currentData()
+        run = batch / "runs" / run_id if run_id else None
+
+        def read(_):
+            return read_batch_timing(batch), read_run_timing(run) if run else None
+
+        def show(records):
+            batch_data, run_data = records
+            lines = [self.timing_lines("当前批次", batch_data)]
+            if run:
+                lines.append(self.timing_lines(f"运行 {run_id[:8]}", run_data))
+            box = QMessageBox(self.page)
+            box.setWindowTitle("用时记录")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText("\n\n".join(lines))
+            open_files = box.addButton("打开记录目录", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Close)
+            box.exec()
+            if box.clickedButton() == open_files:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(run if run_data is not None else batch)))
+
+        self.busy_job(read, show)
 
     def check_lines(self, preview):
         states = {"supported": "支持", "conflict": "冲突", "unknown": "网关未声明"}
@@ -392,6 +551,19 @@ class SubmitController:
     def run_finished(self, result):
         self.refresh_runs(result.get("run_id"))
         self.show_status(result)
+        if result.get("run_id") and (result.get("scheduler") or {}).get("state") == "finished":
+            from batch_image.timing import read_run_timing
+
+            batch = self.batch.currentData()[0]
+            try:
+                record = read_run_timing(batch / "runs" / result["run_id"])
+            except (OSError, ValueError, KeyError):
+                return
+            if record:
+                average, total = record.get("avg_image_seconds"), record.get("elapsed_seconds")
+                parts = [f"单张平均 {average:.2f} 秒" if average is not None else "单张平均未记录",
+                         f"运行总历时 {total:.2f} 秒" if total is not None else ""]
+                self.status.setText(self.status.text() + "\n" + " · ".join(filter(None, parts)))
 
     def show_row(self, item):
         row = self.rows.get(item.get("id"))
@@ -403,6 +575,8 @@ class SubmitController:
             reason = "网关明确报告限流（429）"
         elapsed = item.get("elapsed_seconds")
         label = " · ".join(value for value in (reason, f"{elapsed:.1f} 秒" if isinstance(elapsed, (int, float)) else None) if value)
+        if item.get("provider_request_id"):
+            self.tasks.item(row, 3).setToolTip(f"网关请求编号：{item['provider_request_id']}")
         self.tasks.setItem(row, 4, QTableWidgetItem(label))
 
     def show_status(self, status):

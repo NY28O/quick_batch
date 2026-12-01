@@ -41,6 +41,8 @@ QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QListView, QListWidget, QTreeWid
     background: #191b21; border: 1px solid #30323a; border-radius: 5px; padding: 5px;
     selection-background-color: #3c3e68; }
 QHeaderView::section { background: #1e2027; color: #adb0bd; border: 0; padding: 7px; }
+QTableView QTableCornerButton::section { background: #1e2027; border: 0px; }
+QAbstractItemView { alternate-background-color: #1d1f26; }
 QToolTip { color: #f0f0f5; background: #25262d; border: 1px solid #41424c; }
 """
 
