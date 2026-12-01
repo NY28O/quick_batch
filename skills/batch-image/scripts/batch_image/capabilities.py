@@ -63,32 +63,61 @@ _CODEX_IMAGE_FAMILY = re.compile(
 )
 _CODEX_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _CODEX_CONFIG_LIMIT = 8 * 1024 * 1024
+_CODEX_GATEWAY_PATH = "/gw/codex/v1"
 
 
-def _is_local_codex_gateway(endpoint: str) -> bool:
-    url = urlsplit(endpoint)
-    return url.hostname in {"localhost", "127.0.0.1", "::1"} and url.path == "/gw/codex/v1"
+def is_local_codex_gateway(endpoint: str) -> bool:
+    try:
+        url = urlsplit(endpoint)
+        return (url.scheme in {"http", "https"} and url.hostname in {"localhost", "127.0.0.1", "::1"}
+                and url.path.rstrip("/") == _CODEX_GATEWAY_PATH)
+    except ValueError:
+        return False
+
+
+def _read_codex_gateway_config() -> tuple[dict, dict]:
+    try:
+        path = Path.home() / ".codex-session-delete" / "gateway.json"
+        with path.open("rb") as stream:
+            data = stream.read(_CODEX_CONFIG_LIMIT + 1)
+    except FileNotFoundError:
+        raise ValueError("未找到 Codex++ 网关配置，请先在 Codex++ 中应用网关模式") from None
+    except (OSError, RuntimeError):
+        raise ValueError("无法读取 Codex++ 网关配置") from None
+    if len(data) > _CODEX_CONFIG_LIMIT:
+        raise ValueError("Codex++ 网关配置文件过大")
+    try:
+        config = json.loads(data)
+        binding = config["bindings"]["codex"]
+        if not isinstance(binding, dict):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ValueError("Codex++ 网关配置格式无效，请重新应用网关模式") from None
+    if binding.get("enabled") is not True:
+        raise ValueError("Codex++ 的 Codex 客户端未启用网关模式")
+    return config, binding
+
+
+def load_codex_gateway_config() -> tuple[str, str]:
+    """读取 Codex++ 已应用的本机网关地址和密钥。"""
+    _, binding = _read_codex_gateway_config()
+    token = binding.get("token")
+    restore = binding.get("restore")
+    port = restore.get("appliedPort") if isinstance(restore, dict) else None
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Codex++ 网关端口无效，请重新应用网关模式")
+    if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+        raise ValueError("Codex++ 网关密钥无效，请重新应用网关模式")
+    return f"http://127.0.0.1:{port}{_CODEX_GATEWAY_PATH}", token
 
 
 def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, dict]:
     """从 Codex++ 当前启用的供应商池读取生图候选；不把聊天目录当作生图目录。"""
-    path = Path.home() / ".codex-session-delete" / "gateway.json"
-    try:
-        with path.open("rb") as stream:
-            data = stream.read(_CODEX_CONFIG_LIMIT + 1)
-        if len(data) > _CODEX_CONFIG_LIMIT:
-            raise ValueError("配置文件过大")
-        config = json.loads(data)
-        binding = config["bindings"]["codex"]
-        providers = config["providers"]
-        excluded = binding.get("poolExclude", [])
-        if not isinstance(providers, list) or not isinstance(excluded, list):
-            raise ValueError("供应商池格式无效")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        raise ValueError("无法读取 Codex++ 生图配置，请在 Codex++ 中确认已应用网关模式") from None
-
-    if binding.get("enabled") is not True:
-        raise ValueError("Codex++ 的 Codex 客户端未启用网关模式")
+    config, binding = _read_codex_gateway_config()
+    providers = config.get("providers")
+    excluded = binding.get("poolExclude", [])
+    if not isinstance(providers, list) or not isinstance(excluded, list):
+        raise ValueError("Codex++ 供应商池格式无效，请重新应用网关模式")
     token = binding.get("token")
     if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), api_key.encode("utf-8")):
         raise ValueError("Codex++ 桌面配置与当前网关密钥不匹配，请刷新或重新应用网关模式")
@@ -140,7 +169,7 @@ class Gateway:
         if len(body) > 2 * 1024 * 1024:
             raise ValueError("网关模型列表过大")
         payload = _json(body)
-        is_codex = _is_local_codex_gateway(self.endpoint)
+        is_codex = is_local_codex_gateway(self.endpoint)
         models = _model_rows(payload, include_non_image=is_codex)
         limit = payload.get("max_concurrency") if isinstance(payload, dict) else None
         if type(limit) is not int or limit < 1:

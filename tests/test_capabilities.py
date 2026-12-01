@@ -13,7 +13,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/batch-image/scripts'))
 
-from batch_image.capabilities import (Gateway, check_parameters, load_probe, save_probe)
+from batch_image.capabilities import (Gateway, check_parameters, load_codex_gateway_config, load_probe, save_probe)
 
 
 class CapabilityTests(unittest.TestCase):
@@ -112,6 +112,28 @@ class CapabilityTests(unittest.TestCase):
         with patch('pathlib.Path.home', side_effect=AssertionError('普通网关不应读取 Codex++ 配置')):
             self.assertIn('only-name', self.gateway.discover().models)
 
+    def test_load_codex_gateway_config_reads_applied_port_and_token(self):
+        self.write_codex_routes()
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            endpoint, token = load_codex_gateway_config()
+        self.assertEqual(endpoint, 'http://127.0.0.1:57321/gw/codex/v1')
+        self.assertEqual(token, 'test-key')
+
+    def test_load_codex_gateway_config_rejects_missing_or_invalid_binding(self):
+        config = Path(self.cwd.name) / '.codex-session-delete' / 'gateway.json'
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(json.dumps({'bindings': {'codex': {'enabled': False}}}), encoding='utf-8')
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            with self.assertRaisesRegex(ValueError, '未启用网关模式'):
+                load_codex_gateway_config()
+
+        config.write_text(json.dumps({'bindings': {'codex': {'enabled': True, 'token': 'test-key',
+                                                               'restore': {'appliedPort': 0}}}}),
+                          encoding='utf-8')
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            with self.assertRaisesRegex(ValueError, '端口'):
+                load_codex_gateway_config()
+
     def codex_gateway(self):
         return Gateway(self.gateway.endpoint.removesuffix('/v1') + '/gw/codex/v1', 'test-key')
 
@@ -122,7 +144,8 @@ class CapabilityTests(unittest.TestCase):
         config = Path(self.cwd.name) / '.codex-session-delete' / 'gateway.json'
         config.parent.mkdir(exist_ok=True)
         config.write_text(json.dumps({
-            'bindings': {'codex': {'enabled': True, 'token': binding_token, 'poolExclude': ['excluded']}},
+            'bindings': {'codex': {'enabled': True, 'token': binding_token, 'poolExclude': ['excluded'],
+                                   'restore': {'appliedPort': 57321}}},
             'providers': [supplier('main', True, provider_list if provider_list is not None else
                                    'chat-main\ngpt-image-2.5-sunburst\nmai-image-2.7\ngpt-image-listed\nmai-image-2.7\ngpt-image-chat-only'),
                           supplier('excluded', True, 'minimax-h3-image-excluded'),

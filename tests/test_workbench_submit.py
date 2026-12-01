@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,101 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, '请安装桌面依赖')
 class SubmitPageTests(unittest.TestCase):
+    def test_refresh_autofills_and_reloads_codex_gateway(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLineEdit
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        requests = []
+
+        def wait_for_job(window):
+            deadline = time.monotonic() + 3
+            while window._jobs and time.monotonic() < deadline:
+                QTest.qWait(10)
+            return not window._jobs
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get('Authorization')))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"chat-only"}]}')
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            root = Path(folder)
+            config = root / '.codex-session-delete' / 'gateway.json'
+            config.parent.mkdir()
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+            thread.start()
+            with patch.dict(os.environ, {'BATCH_IMAGE_BASE_URL': '', 'BATCH_IMAGE_API_KEY': ''}), \
+                    patch('pathlib.Path.home', return_value=root):
+                window = WorkbenchWindow(root, page_factories={'submit': build_submit}, smoke=True)
+                try:
+                    window.set_page('submit')
+                    c = window.pages['submit'].submit
+                    for suffix in ('first', 'updated'):
+                        token, model = f'fixture-{suffix}', f'gpt-image-{suffix}'
+                        config.write_text(json.dumps({
+                            'bindings': {'codex': {'enabled': True, 'token': token,
+                                                   'restore': {'appliedPort': server.server_port}}},
+                            'providers': [{'enabled': True, 'relay': {'id': 'test', 'modelList': f'{model} chat-only'}}],
+                        }), encoding='utf-8')
+                        c.fetch.click()
+                        self.assertEqual(c.endpoint.text(), f'http://127.0.0.1:{server.server_port}/gw/codex/v1')
+                        self.assertEqual(c.key.text(), token)
+                        self.assertEqual(c.key.echoMode(), QLineEdit.EchoMode.Password)
+                        self.assertTrue(wait_for_job(window))
+                        self.assertEqual([c.model.itemText(i) for i in range(c.model.count())], [model])
+                        self.assertEqual(requests[-1], ('/gw/codex/v1/models', f'Bearer {token}'))
+
+                    QTest.keyClick(c.key, Qt.Key.Key_End)
+                    QTest.keyClick(c.key, Qt.Key.Key_Backspace)
+                    self.assertEqual(c.key.text(), 'fixture-updated')
+                    c.endpoint.setText(f'http://127.0.0.1:{server.server_port}/v1')
+                    self.assertEqual(c.key.text(), '')
+                    QTest.keyClicks(c.key, 'manual-key')
+                    c.fetch.click()
+                    self.assertTrue(wait_for_job(window))
+                    self.assertEqual(c.model.currentText(), 'chat-only')
+                    self.assertEqual(requests[-1], ('/v1/models', 'Bearer manual-key'))
+                finally:
+                    wait_for_job(window)
+                    window.close()
+                    server.shutdown()
+                    thread.join()
+
+    def test_refresh_explains_unusable_codex_config_without_requesting_models(self):
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {'BATCH_IMAGE_BASE_URL': '', 'BATCH_IMAGE_API_KEY': ''}):
+            root = Path(folder)
+            config = root / '.codex-session-delete' / 'gateway.json'
+            config.parent.mkdir()
+            window = WorkbenchWindow(root, page_factories={'submit': build_submit}, smoke=True)
+            try:
+                c = window.pages['submit'].submit
+                with patch('pathlib.Path.home', return_value=root):
+                    for content, expected in ((None, '未找到'), ('{', '格式无效'),
+                                              ('{"bindings":{"codex":{"enabled":false}}}', '未启用网关模式')):
+                        with self.subTest(expected=expected):
+                            if content is not None:
+                                config.write_text(content, encoding='utf-8')
+                            c.fetch.click()
+                            self.assertFalse(c.busy)
+                            self.assertIn(expected, c.status.text())
+                            self.assertEqual(c.model.count(), 0)
+            finally:
+                window.close()
+
     def test_running_list_keeps_scroll_arrows_and_checkbox_stays_locked(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest

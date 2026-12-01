@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLay
                                QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
                                QTableWidgetItem, QWidget)
 
-from batch_image.capabilities import Gateway
+from batch_image.capabilities import Gateway, is_local_codex_gateway, load_codex_gateway_config
 from batch_image.manifest import MAX_CONCURRENCY
 from batch_image.submission import execute_run, preview_run, probe_task, resume_run, run_status
 from batch_image.workbench import list_workbench_batches, list_workbench_runs
@@ -50,7 +50,7 @@ class SubmitController:
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.batch = QComboBox()
         self.endpoint = QLineEdit(os.environ.get("BATCH_IMAGE_BASE_URL", ""))
-        self.endpoint.setPlaceholderText("生图网关地址（含版本前缀）")
+        self.endpoint.setPlaceholderText("留空时，「刷新模型」自动连接本机 Codex++")
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.key.setPlaceholderText("留空使用 BATCH_IMAGE_API_KEY")
@@ -127,8 +127,8 @@ class SubmitController:
         self.timing.clicked.connect(self.show_timing)
         self.all.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Checked))
         self.none.clicked.connect(lambda: self.mark_tasks(Qt.CheckState.Unchecked))
-        for field in (self.endpoint, self.key):
-            field.textChanged.connect(self.forget_catalog)
+        self.endpoint.textChanged.connect(self.gateway_address_changed)
+        self.key.textChanged.connect(self.forget_catalog)
         for signal in (self.model.currentIndexChanged, self.limit.valueChanged, self.background.toggled):
             signal.connect(self.invalidate_check)
         self.timer = QTimer(page)
@@ -266,6 +266,15 @@ class SubmitController:
         self.model.clear()
         self.invalidate_check()
 
+    def gateway_address_changed(self):
+        self.clear_codex_key()
+        self.forget_catalog()
+
+    def clear_codex_key(self):
+        if self.key.isReadOnly():
+            self.key.clear()
+            self.key.setReadOnly(False)
+
     def gateway_config(self):
         return Gateway(self.endpoint.text().strip(), self.key.text() or os.environ.get("BATCH_IMAGE_API_KEY", ""))
 
@@ -291,9 +300,16 @@ class SubmitController:
 
     def discover(self):
         self.forget_catalog()
+        endpoint = self.endpoint.text().strip()
         try:
+            if not endpoint or is_local_codex_gateway(endpoint):
+                endpoint, api_key = load_codex_gateway_config()
+                self.endpoint.setText(endpoint)
+                self.key.setText(api_key)
+                self.key.setReadOnly(True)
             gateway = self.gateway_config()
         except ValueError as exc:
+            self.clear_codex_key()
             self.status.setText(str(exc))
             return
         self.status.setText("正在读取网关模型…")
