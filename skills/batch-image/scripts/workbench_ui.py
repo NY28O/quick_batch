@@ -171,7 +171,7 @@ class WorkbenchWindow(QMainWindow):
             rail.addWidget(button)
             self.page_group.addButton(button)
             self.navigation_buttons[key] = button
-            page = WorkbenchPage(title, description, scrollable=key == "restore")
+            page = WorkbenchPage(title, description, scrollable=key in {"submit", "restore"})
             if key in (page_factories or {}):
                 page_factories[key](self, page)
             else:

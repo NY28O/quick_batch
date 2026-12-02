@@ -109,6 +109,44 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual({row['state'] for row in status}, {'unknown'})
         self.assertEqual(self.calls, [('/gw/codex/v1/models', 'Bearer test-key')])
 
+    def test_local_codex_route_changes_invalidate_probes_without_gateway_route_identity(self):
+        self.data = {'data': [{'id': 'gpt-image-listed'}]}
+        self.write_codex_routes(provider_list='gpt-image-listed', relay_token='relay-test-key')
+        gateway = self.codex_gateway()
+        batch = Path(self.cwd.name)
+        task = {'id': 'codex-route', 'operation': 'generate', 'files': [],
+                'params': {'model': 'gpt-image-listed', 'prompt': 'fixture'}}
+        with patch('pathlib.Path.home', return_value=batch):
+            first = gateway.discover()
+            record = gateway.probe(task)
+            self.assertEqual(record['outcome'], 'transparent')
+            save_probe(batch, record)
+            self.assertEqual(load_probe(batch, gateway.endpoint, task,
+                                        route_config_identity=first.route_config_identity), record)
+            self.assertEqual(gateway.discover().route_config_identity, first.route_config_identity)
+
+            self.write_codex_routes(provider_list='gpt-image-listed', relay_id='alternate',
+                                    relay_token='relay-next-key')
+            second = gateway.discover()
+
+        self.assertEqual(first.models, second.models)
+        self.assertNotEqual(first.route_config_identity, second.route_config_identity)
+        self.assertIsNone(load_probe(batch, gateway.endpoint, task,
+                                     route_config_identity=second.route_config_identity))
+        probe_file, = (batch / 'probes').glob('*.json')
+        saved = probe_file.read_text(encoding='utf-8')
+        self.assertNotIn('test-key', saved)
+        self.assertNotIn('relay-test-key', saved)
+
+    def test_local_codex_prefers_route_identity_returned_by_gateway(self):
+        self.data = {'data': [{'id': 'gpt-image-listed'}], 'route_config_identity': 'reported'}
+        self.write_codex_routes(provider_list='gpt-image-listed')
+        gateway = self.codex_gateway()
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            self.assertEqual(gateway.discover().route_config_identity, 'reported')
+            self.data.pop('route_config_identity')
+            self.assertNotEqual(gateway.discover().route_config_identity, 'reported')
+
     def test_codex_routes_never_fall_back_to_chat_or_another_binding(self):
         self.data = {'data': [{'id': 'chat-main'}]}
         self.write_codex_routes(binding_token='other-key')
@@ -149,7 +187,8 @@ class CapabilityTests(unittest.TestCase):
     def codex_gateway(self):
         return Gateway(self.gateway.endpoint.removesuffix('/v1') + '/gw/codex/v1', 'test-key')
 
-    def write_codex_routes(self, *, binding_token='test-key', provider_list=None):
+    def write_codex_routes(self, *, binding_token='test-key', provider_list=None, relay_id='main',
+                           relay_token='relay-fixture'):
         def supplier(relay_id, enabled, names):
             return {'enabled': enabled, 'relay': {'id': relay_id, 'modelList': names}}
 
@@ -158,8 +197,9 @@ class CapabilityTests(unittest.TestCase):
         config.write_text(json.dumps({
             'bindings': {'codex': {'enabled': True, 'token': binding_token, 'poolExclude': ['excluded'],
                                    'restore': {'appliedPort': 57321}}},
-            'providers': [supplier('main', True, provider_list if provider_list is not None else
-                                   'chat-main\ngpt-image-2.5-sunburst\nmai-image-2.7\ngpt-image-listed\nmai-image-2.7\ngpt-image-chat-only'),
+            'providers': [{**supplier(relay_id, True, provider_list if provider_list is not None else
+                                    'chat-main\ngpt-image-2.5-sunburst\nmai-image-2.7\ngpt-image-listed\nmai-image-2.7\ngpt-image-chat-only'),
+                           'apiKey': relay_token},
                           supplier('excluded', True, 'minimax-h3-image-excluded'),
                           supplier('disabled', False, 'doubao-seedream-5-5-261028')],
         }), encoding='utf-8')

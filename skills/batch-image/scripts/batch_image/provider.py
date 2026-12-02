@@ -164,8 +164,12 @@ def _extension(data: bytes) -> str:
 def decode_results(body: bytes) -> tuple[list[tuple[int, str, bytes]], list[int]]:
     try:
         payload = json.loads(body)
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         raise ValueError("生图服务响应不是有效的 JSON。") from None
+    return decode_image_payload(payload)
+
+
+def decode_image_payload(payload: object) -> tuple[list[tuple[int, str, bytes]], list[int]]:
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list) or not items:
         raise ValueError("生图服务未返回图片列表。")

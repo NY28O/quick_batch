@@ -8,13 +8,15 @@ from pathlib import Path
 from . import runner
 from .capabilities import PARAMETER_FIELDS, check_parameters, load_probe, save_probe
 from .manifest import MAX_CONCURRENCY, canonical, read_json, sha, valid_int
+from .parameter_adapter import adapt_parameters
 from .provider import validate_endpoint
 from .workbench import (_checked, _run_path, _selected, _verify, batch_operation,
                         create_run_snapshot, load_candidate_snapshot, load_run_snapshot, record_artifact)
 
 
 _BACKGROUNDS = {"default", "opaque", "transparent"}
-_RUN_PARAMETER_FIELDS = (*PARAMETER_FIELDS, "background")
+_RUN_PARAMETER_FIELDS = (*PARAMETER_FIELDS, "background", "area", "aspect_ratio", "image_size", "num_images")
+_SELECTION_FIELDS = {"size", "resolution", "ratio", "quality", "n", "background", "output_format"}
 
 
 def _run_parameters(value):
@@ -28,24 +30,69 @@ def _run_parameters(value):
     return dict(value)
 
 
-def _task(candidate, item, model, background, run_params=None):
+def _selection(value, inherit_fields):
+    if value is not None and (not isinstance(value, dict) or set(value).difference(_SELECTION_FIELDS)
+                              or any(item is not None and type(item) not in (str, int) for item in value.values())):
+        raise ValueError("运行参数无效：请重新设置分组参数")
+    if (not isinstance(inherit_fields, (list, tuple))
+            or any(not isinstance(name, str) or name not in PARAMETER_FIELDS for name in inherit_fields)):
+        raise ValueError("沿用的冻结参数无效")
+    return None if value is None else dict(value), sorted(set(inherit_fields))
+
+
+def _task(candidate, item, model, background, run_params=None, *, inherit_fields=(), wire_params=None):
     params = dict(item["params"])
-    # 新运行显式传入 run_params（包括空字典）时，从网关默认开始。
-    # 只有历史/续跑调用传入 None，才保留候选快照中的旧参数。
     if run_params is not None:
         for key in _RUN_PARAMETER_FIELDS:
-            params.pop(key, None)
+            if key not in inherit_fields:
+                params.pop(key, None)
     for key, value in (run_params or {}).items():
         if value is None:
             params.pop(key, None)
         else:
             params[key] = value
-    params.update(model=model, prompt=item["prompt"])
     if background in {"opaque", "transparent"}:
         params["background"] = background
+    if wire_params is not None:
+        params = dict(wire_params)
+    params.update(model=model, prompt=item["prompt"])
     return {"id": item["id"], "operation": "edit", "params": params,
             "files": [{"field": "image[]", "path": str(Path(candidate["source_dir"]) / item["path"]),
                        "sha256": item["sha256"]}]}
+
+
+def _wire_values(task):
+    return {key: val for key, val in task["params"].items() if key not in ("model", "prompt")}
+
+
+def _request_configuration(candidate, item, catalog, model, background, run_params, selection, inherit_fields,
+                           endpoint, route_alias, *, frozen_wire=None):
+    """计算一次发送参数；预检、单项试跑和批量提交均使用此入口。"""
+    if frozen_wire is not None:
+        return _task(candidate, item, model, background, wire_params=frozen_wire), [], set(frozen_wire)
+    overrides = {} if selection is not None and run_params is None else run_params
+    task = _task(candidate, item, model, background, overrides, inherit_fields=inherit_fields)
+    explicit = {k for k, v in (run_params or {}).items() if v not in (None, "default")}
+    if background != "default":
+        explicit.add("background")
+    if selection is None:
+        return task, [], explicit
+    # 在新运行中，同一字段的分组选择优先于旧控件及冻结参数。背景由提交页决定。
+    before = _wire_values(task)
+    chosen = {key: before[key] for key in (*PARAMETER_FIELDS, "background") if key in before}
+    if {"resolution", "ratio"} & selection.keys():
+        chosen.pop("size", None)
+    chosen.update(selection)
+    chosen["background"] = background
+    gateway = {**catalog.models.get(model, {}), "endpoint": endpoint}
+    if route_alias is not None:
+        gateway["route_alias"] = route_alias
+    adapted = adapt_parameters(model, chosen, gateway, operation=task["operation"])
+    task["params"] = {**{key: val for key, val in before.items() if key not in _RUN_PARAMETER_FIELDS},
+                      **adapted["params"], "model": model, "prompt": item["prompt"]}
+    rows = [row for row in adapted["checks"] if row["state"] != "omitted"]
+    explicit.update(row["wire_field"] for row in rows if row["field"] != "response_format")
+    return task, rows, explicit
 
 
 def _choices(model, background, user_limit):
@@ -60,72 +107,109 @@ def _capability_rows(catalog, tasks):
             check_parameters(catalog, task["params"]["model"], task["operation"], task["params"])]
 
 
-def _probe_confirmed(record):
-    return (isinstance(record, dict) and valid_int(record.get("http_status"), 200, 299)
-            and record.get("outcome") in {"transparent", "mixed", "opaque"})
+def _probe_confirmed(record, wire):
+    if not isinstance(record, dict) or not valid_int(record.get("http_status"), 200, 299):
+        return False
+    requested = wire.get("background")
+    if requested in {"transparent", "opaque"}:
+        return record.get("outcome") == requested
+    return record.get("outcome") in {"transparent", "mixed", "opaque"}
+
+
+def _assemble(candidate, ids, catalog, model, background, run_params, selection, inherit_fields,
+              endpoint, route_alias, frozen_wire_by_id=None):
+    tasks, checks, explicit_by_id = [], [], {}
+    for item in _selected(candidate, ids):
+        task, adapter_rows, explicit = _request_configuration(
+            candidate, item, catalog, model, background, run_params, selection, inherit_fields,
+            endpoint, route_alias, frozen_wire=None if frozen_wire_by_id is None else frozen_wire_by_id[item["id"]])
+        checks.extend({"id": item["id"], **row} for row in adapter_rows)
+        # 独立保留网关操作、组合与透明格式检查；已转换的字段由适配器报告。
+        mapped_wires = {row["wire_field"] for row in adapter_rows}
+        checks.extend(row for row in _capability_rows(catalog, [task])
+                      if row["field"] not in mapped_wires or row.get("reason") == "model_missing")
+        explicit_by_id[item["id"]] = explicit
+        tasks.append(task)
+    return tasks, checks, explicit_by_id
 
 
 def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit, *, run_params=None,
-                require_pilot=False, route_alias=None, route_config_identity=None):
+                require_pilot=False, route_alias=None, route_config_identity=None, parameter_selection=None,
+                inherit_fields=(), frozen_wire_by_id=None):
     endpoint = validate_endpoint(endpoint)
     _choices(model, background, user_limit)
     batch_dir = _checked(Path(batch_dir))
     candidate = load_candidate_snapshot(batch_dir)
     run_params = _run_parameters(run_params)
-    tasks = [_task(candidate, item, model, background, run_params) for item in _selected(candidate, ids)]
-    counts = [task["params"].get("n", 1) for task in tasks]
-    if not all(valid_int(count, 1, 10) for count in counts):
-        raise ValueError("每个任务的输出数量 n 必须为 1–10")
-    rows = _capability_rows(catalog, tasks)
-    limit = min(user_limit, catalog.max_concurrency or MAX_CONCURRENCY)
-    effective = {}
-    for task in tasks:
-        values = {"n": 1, **{key: value for key, value in task["params"].items() if key in PARAMETER_FIELDS}}
-        effective.setdefault(canonical(values), values)
-    explicit = {key for key, value in (run_params or {}).items() if value not in (None, "default")}
-    if background != "default":
-        explicit.add("background")
+    parameter_selection, inherit_fields = _selection(parameter_selection, inherit_fields)
     route_alias = route_alias if route_alias is not None else getattr(catalog, "route_alias", None)
     route_config_identity = (route_config_identity if route_config_identity is not None
                              else getattr(catalog, "route_config_identity", None))
-    probe_by_id = {task["id"]: load_probe(batch_dir, endpoint, task,
-                                           route_alias=route_alias,
-                                           route_config_identity=route_config_identity)
-                   for task in tasks}
-    probe_required_ids = []
-    if require_pilot and explicit:
-        uncertain_ids = {row["id"] for row in rows
-                         if row["state"] == "unknown" and row.get("field") in explicit}
-        probe_required_ids = [task["id"] for task in tasks
-                              if task["id"] in uncertain_ids
-                              and not _probe_confirmed(probe_by_id.get(task["id"]))]
+    tasks, rows, explicit_by_id = _assemble(candidate, ids, catalog, model, background, run_params,
+                                             parameter_selection, inherit_fields, endpoint, route_alias,
+                                             frozen_wire_by_id)
+    counts = [runner.expected_image_count(task["params"]) for task in tasks]
+    if not all(valid_int(count, 1, 10) for count in counts):
+        raise ValueError("每个任务的输出数量必须为 1–10")
+    limit = min(user_limit, catalog.max_concurrency or MAX_CONCURRENCY)
+    wire_by_id = {task["id"]: _wire_values(task) for task in tasks}
+    grouped_wire = {canonical(values): values for values in wire_by_id.values()}
+    effective = {}
+    for task, count in zip(tasks, counts):
+        values = {"n": count, **{key: value for key, value in task["params"].items() if key in PARAMETER_FIELDS}}
+        effective.setdefault(canonical(values), values)
+    records = {task["id"]: load_probe(batch_dir, endpoint, task,
+                                      route_alias=route_alias, route_config_identity=route_config_identity)
+               for task in tasks}
+    probed = {task_id: record for task_id, record in records.items() if _probe_confirmed(record, wire_by_id[task_id])}
+    accepted_settings = {canonical(wire_by_id[task_id]) for task_id in probed}
+    uncertain_ids = {row["id"] for row in rows if row["state"] == "unknown"
+                     and row.get("wire_field", row["field"]) in explicit_by_id[row["id"]]}
+    # 每组实际发送参数只需试跑一个代表任务，不为相同设置重复出图。
+    needs_pilot = []
+    if require_pilot:
+        seen = set(accepted_settings)
+        for task_id, settings in wire_by_id.items():
+            signature = canonical(settings)
+            if task_id in uncertain_ids and signature not in seen:
+                needs_pilot.append(task_id)
+                seen.add(signature)
     return {"batch_dir": str(batch_dir), "candidate_sha256": sha(canonical(candidate)),
             "selected_ids": list(ids), "endpoint": endpoint, "model": model, "background": background,
             "run_params": run_params, "effective_parameters": list(effective.values()),
+            "parameter_selection": parameter_selection, "inherit_fields": inherit_fields,
+            "wire_parameters": list(grouped_wire.values()), "wire_by_id": wire_by_id,
             "user_limit": user_limit, "gateway_limit": catalog.max_concurrency, "max_concurrency": limit,
             "initial_concurrency": min(2, limit), "task_count": len(tasks), "expected_images": sum(counts),
             "checks": rows, "conflicts": [row for row in rows if row["state"] == "conflict"],
             "unknown": [row for row in rows if row["state"] == "unknown"],
-            "probed_ids": [task["id"] for task in tasks if _probe_confirmed(probe_by_id.get(task["id"]))],
-            "probe_required_ids": probe_required_ids,
-            "pilot_passed": not probe_required_ids,
-            "route_alias": route_alias,
+            "probed_ids": list(probed), "probe_required_ids": needs_pilot, "require_pilot": require_pilot,
+            "actual_models": {task_id: record["actual_model"] for task_id, record in records.items()
+                              if record and record.get("actual_model")},
+            "pilot_passed": not needs_pilot, "route_alias": route_alias,
             "route_config_identity": route_config_identity}
 
 
-def probe_task(batch_dir, task_id, gateway, catalog, model, background, *, run_params=None):
+def probe_task(batch_dir, task_id, gateway, catalog, model, background, *, run_params=None, parameter_selection=None,
+               inherit_fields=()):
     batch_dir = _checked(Path(batch_dir))
     _choices(model, background, 1)
+    run_params = _run_parameters(run_params)
+    selection, inherit_fields = _selection(parameter_selection, inherit_fields)
     with batch_operation(batch_dir):
-        if catalog.source == "codex_plus_plus":
-            catalog = gateway.discover()
+        if selection is not None or catalog.source == "codex_plus_plus":
+            fresh = gateway.discover()
+            if selection is not None and fresh != catalog:
+                raise ValueError("网关能力或路由已变更，请刷新模型后再试跑")
+            catalog = fresh
         candidate = load_candidate_snapshot(batch_dir)
-        row, = _verify(candidate, [task_id])
-        task = _task(candidate, row, model, background, _run_parameters(run_params))
-        if any(check["state"] == "conflict" for check in _capability_rows(catalog, [task])):
+        _verify(candidate, [task_id])
+        (task,), rows, _ = _assemble(candidate, [task_id], catalog, model, background, run_params,
+                                      selection, inherit_fields, gateway.endpoint, catalog.route_alias)
+        if any(check["state"] == "conflict" for check in rows):
             raise ValueError("试跑参数与网关能力冲突")
-        if not valid_int(task["params"].get("n", 1), 1, 10):
-            raise ValueError("试跑输出数量 n 必须为 1–10")
+        if not valid_int(runner.expected_image_count(task["params"]), 1, 10):
+            raise ValueError("试跑输出数量必须为 1–10")
         record = gateway.probe(task)
         save_probe(batch_dir, record)
         return record
@@ -194,25 +278,30 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, 
         if stop_event is not None and stop_event.is_set():
             return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
         scheduler = {"user_limit": preview["user_limit"], "gateway_limit": preview["gateway_limit"],
-                     "endpoint": preview["endpoint"]}
+                     "endpoint": preview["endpoint"],
+                     "route_alias": preview.get("route_alias"), "route_config_identity": preview.get("route_config_identity")}
+        frozen_wire = None
         if source_run_id is not None:
             from .uncertain_review import validate_retry_launch
 
-            validate_retry_launch(batch_dir, source_run_id, preview)
+            frozen_wire = validate_retry_launch(batch_dir, source_run_id, preview)
             scheduler["source_run_id"] = source_run_id
         catalog = gateway.discover()
         refreshed = preview_run(batch_dir, preview["selected_ids"], gateway.endpoint, catalog,
                                 preview["model"], preview["background"], preview["user_limit"],
-                                run_params=preview.get("run_params"))
+                                run_params=preview.get("run_params"), require_pilot=preview.get("require_pilot", False),
+                                parameter_selection=preview.get("parameter_selection"),
+                                inherit_fields=preview.get("inherit_fields", ()), frozen_wire_by_id=frozen_wire)
         if refreshed != preview:
             raise ValueError("网关能力或提交设置已变更，请重新预检")
         if stop_event is not None and stop_event.is_set():
             return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
         run = create_run_snapshot(batch_dir, preview["selected_ids"], preview["model"], preview["background"],
-                                  scheduler, run_params=refreshed["run_params"])
+                                  scheduler, run_params=refreshed["run_params"], wire_by_id=refreshed["wire_by_id"])
         batch = WorkbenchRun(batch_dir, run["run_id"])
         plan = {"batch_dir": str(batch.folder), "endpoint": gateway.endpoint, "concurrency": preview["user_limit"],
-                "requests": [_task(candidate, item, run["model"], run["background"], run.get("run_params"))
+                "requests": [_task(candidate, item, run["model"], run["background"],
+                                   wire_params=refreshed["wire_by_id"][item["id"]])
                              for item in _selected(candidate, run["selected_ids"])]}
         batch.init(plan)
         return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event)
@@ -241,6 +330,10 @@ def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, re
         cap = run["scheduler"]["gateway_limit"]
         if pending and not (stop_event and stop_event.is_set()):
             catalog = gateway.discover()
+            for name in ("route_alias", "route_config_identity"):
+                original = run["scheduler"].get(name)
+                if original is not None and original != getattr(catalog, name, None):
+                    raise ValueError("网关路由已变更，请恢复原路由后继续此运行")
             if any(row["state"] == "conflict" for row in _capability_rows(catalog, pending)):
                 raise ValueError("原运行模型已下线或原参数与当前网关能力冲突")
             cap = min(cap or MAX_CONCURRENCY, catalog.max_concurrency or MAX_CONCURRENCY)

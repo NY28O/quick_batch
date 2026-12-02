@@ -11,7 +11,7 @@ import time
 from PIL import Image
 
 from .manifest import canonical, read_json, read_source, sha, valid_int
-from .runner import VALID_STATES
+from .runner import VALID_STATES, expected_image_count
 from .submission import WorkbenchRun, _task, execute_run, preview_run
 from .workbench import (
     _RUN_ID, _artifact_identity, _checked, _records, _verify, batch_operation,
@@ -50,10 +50,15 @@ def _context(batch_dir, run_id):
             or plan["endpoint"] != run["scheduler"]["endpoint"]
             or plan["concurrency"] != run["scheduler"]["user_limit"]):
         raise ValueError("候选快照与来源运行不一致")
+    wire_by_id = run.get("wire_by_id")
+    if wire_by_id is not None and (not isinstance(wire_by_id, dict) or set(wire_by_id) != set(tasks)
+                                   or any(not isinstance(wire, dict) for wire in wire_by_id.values())):
+        raise ValueError("原运行实际请求参数不完整")
     for task_id, task in tasks.items():
         if (task_id not in candidates
                 or task != _task(candidate, candidates[task_id], run["model"], run["background"],
-                                 run.get("run_params"))):
+                                 run.get("run_params"),
+                                 wire_params=None if wire_by_id is None else wire_by_id[task_id])):
             raise ValueError("任务参数或原图身份与来源运行不一致")
     return batch, run, candidate, tasks
 
@@ -134,7 +139,7 @@ def _image_ok(data, extension, output_format):
 
 
 def _local_outputs(batch, task, state, registered, completed):
-    expected = task["params"].get("n", 1)
+    expected = expected_image_count(task["params"])
     if not valid_int(expected, 1, 10):
         return expected, [], "output_count_conflict"
     count_conflict = (("expected_images" in state and not valid_int(state["expected_images"], expected, expected))
@@ -319,7 +324,7 @@ def preview_uncertain_retry(batch_dir, run_id, selected_ids, gateway):
         catalog = gateway.discover()
         preview = preview_run(batch_dir, selected_ids, gateway.endpoint, catalog,
                               run["model"], run["background"], run["scheduler"]["user_limit"],
-                              run_params=run.get("run_params"))
+                              run_params=run.get("run_params"), frozen_wire_by_id=run.get("wire_by_id"))
     return {**preview, "source_run_id": run_id, "retry_warning": RETRY_WARNING}
 
 
@@ -331,6 +336,7 @@ def validate_retry_launch(batch_dir, source_run_id, preview):
             or preview["user_limit"] != run["scheduler"]["user_limit"]
             or preview["candidate_sha256"] != run["candidate_sha256"]):
         raise ValueError("重跑设置已变更，请重新预检")
+    return run.get("wire_by_id")
 
 
 def execute_uncertain_retry(batch_dir, preview, gateway, *, stop_event=None, on_event=None):

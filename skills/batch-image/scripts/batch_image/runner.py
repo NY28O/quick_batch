@@ -247,6 +247,10 @@ class _ParameterHalt:
         return None, None
 
 
+def expected_image_count(params):
+    return params.get("n", params.get("num_images", 1))
+
+
 def process_response(batch, task, response, api_key):
     result = {"http_status": response.status}
     request_id = response.request_id
@@ -266,7 +270,7 @@ def process_response(batch, task, response, api_key):
             return "failed", {**result, "reason": "request_rejected"}, halt
         return "uncertain", {**result, "reason": "unexpected_http_status"}, halt
 
-    expected = task["params"].get("n", 1)
+    expected = expected_image_count(task["params"])
     try:
         received, invalid = provider.decode_results(response.body)
     except (TypeError, ValueError):

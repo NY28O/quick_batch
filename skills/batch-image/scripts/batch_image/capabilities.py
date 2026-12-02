@@ -115,7 +115,7 @@ def load_codex_gateway_config() -> tuple[str, str]:
     return f"http://127.0.0.1:{port}{_CODEX_GATEWAY_PATH}", token
 
 
-def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, dict]:
+def _codex_image_catalog(api_key: str, advertised: dict[str, dict]) -> tuple[dict[str, dict], str]:
     """从 Codex++ 当前启用的供应商池读取生图候选；不把聊天目录当作生图目录。"""
     config, binding = _read_codex_gateway_config()
     providers = config.get("providers")
@@ -126,13 +126,16 @@ def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, di
     if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), api_key.encode("utf-8")):
         raise ValueError("Codex++ 桌面配置与当前网关密钥不匹配，请刷新或重新应用网关模式")
 
-    models = {}
+    models, active_providers = {}, []
     for entry in providers:
         if not isinstance(entry, dict) or entry.get("enabled") is not True:
             continue
         relay = entry.get("relay")
         if not isinstance(relay, dict) or not relay.get("id") or relay["id"] in excluded:
             continue
+        active_providers.append({key: value for key, value in entry.items()
+                                 if key not in {"modelPrices", "modelWindows", "modelsCheckedAtMs",
+                                                "upstreamGone", "upstreamNew"}})
         entries = relay.get("modelList")
         if not isinstance(entries, str):
             continue
@@ -144,7 +147,16 @@ def _codex_image_rows(api_key: str, advertised: dict[str, dict]) -> dict[str, di
             image_model = True in matches or (None in matches and _CODEX_IMAGE_FAMILY.match(model_id))
             if image_model:
                 models.setdefault(model_id, row or {"id": model_id})
-    return models
+    # 仅保存由当前绑定密钥计算的指纹，不保存供应商地址、密钥或配置正文。
+    route_config = {key: config[key] for key in ("appVersion", "autoModels", "groups", "keyPolicy", "modelSuffix")
+                    if key in config}
+    route_config.update(binding={key: value for key, value in binding.items() if key not in {"token", "restore"}},
+                        providers=active_providers)
+    try:
+        identity = hmac.new(api_key.encode("utf-8"), canonical(route_config), hashlib.sha256).hexdigest()
+    except (ValueError, RecursionError):
+        raise ValueError("Codex++ 路由配置格式无效，请重新应用网关模式") from None
+    return models, f"codex-local:{identity}"
 
 
 class Gateway:
@@ -155,6 +167,8 @@ class Gateway:
             raise ValueError("网关密钥不能为空")
         self.api_key = api_key
         self.timeout = timeout
+        self._configured_route_alias = route_alias
+        self._configured_route_config_identity = route_config_identity
         self.route_alias = route_alias
         self.route_config_identity = route_config_identity
 
@@ -184,16 +198,16 @@ class Gateway:
         config_identity = (payload.get("route_config_identity", payload.get("routeConfigIdentity"))
                            if isinstance(payload, dict) else None)
         if not isinstance(route_alias, str) or not route_alias.strip():
-            route_alias = self.route_alias
+            route_alias = self._configured_route_alias
         if not isinstance(config_identity, str) or not config_identity.strip():
-            config_identity = self.route_config_identity
+            config_identity = self._configured_route_config_identity
+        if is_codex:
+            models, local_identity = _codex_image_catalog(self.api_key, models)
+            config_identity = config_identity or local_identity
         self.route_alias = route_alias
         self.route_config_identity = config_identity
-        if is_codex:
-            return Catalog(models=_codex_image_rows(self.api_key, models), max_concurrency=limit,
-                           source="codex_plus_plus", route_alias=route_alias,
-                           route_config_identity=config_identity)
-        return Catalog(models=models, max_concurrency=limit, route_alias=route_alias,
+        return Catalog(models=models, max_concurrency=limit,
+                       source="codex_plus_plus" if is_codex else "gateway", route_alias=route_alias,
                        route_config_identity=config_identity)
 
     def probe(self, task: dict) -> dict:
@@ -202,7 +216,7 @@ class Gateway:
         params = task.get("params")
         if not isinstance(params, dict) or not isinstance(params.get("model"), str):
             raise ValueError("试跑任务须包含模型")
-        from .runner import make_request
+        from .runner import expected_image_count, make_request
 
         prepared = make_request(task)
         result = {**_probe_key(self.endpoint, task, route_alias=self.route_alias,
@@ -216,12 +230,13 @@ class Gateway:
         if not 200 <= response.status < 300:
             result["reason"] = "request_rejected"
             return result
-        actual_model = _response_model(response.body)
-        if actual_model is not None:
-            result["actual_model"] = actual_model
         try:
-            received, invalid = provider.decode_results(response.body)
-            if not invalid and len(received) == params.get("n", 1):
+            payload = json.loads(response.body)
+            actual_model = _response_model(payload, params['model'])
+            if actual_model is not None:
+                result["actual_model"] = actual_model
+            received, invalid = provider.decode_image_payload(payload)
+            if not invalid and len(received) == expected_image_count(params):
                 answers = []
                 for _, _, data in received:
                     with Image.open(io.BytesIO(data)) as image:
@@ -230,12 +245,13 @@ class Gateway:
                 result["outcome"] = "transparent" if all(answers) else "mixed" if any(answers) else "opaque"
                 result["transparent_count"] = sum(answers)
                 result["images_checked"] = len(answers)
-        except (ValueError, OSError, Image.DecompressionBombError):
+        except (ValueError, OSError, RecursionError, Image.DecompressionBombError):
             pass
         return result
 
 
 PARAMETER_FIELDS = ("size", "quality", "output_format", "n")
+_ADAPTED_WIRE_FIELDS = ("area", "aspect_ratio", "image_size", "num_images", "response_format")
 
 
 def _declared_values(cap):
@@ -276,11 +292,13 @@ def _formats_with_alpha(capabilities):
 
 
 def check_parameters(catalog: Catalog, model: str, operation: str, params: dict) -> list[dict]:
-    fields = ["operation", "size", "quality", "n", "output_format", "background", "transparent_format", "restriction"]
+    wire_fields = ["size", "quality", "n", "output_format", "background"]
+    wire_fields.extend(field for field in _ADAPTED_WIRE_FIELDS if field in params)
+    fields = ["operation", *wire_fields, "transparent_format", "restriction"]
     cap = catalog.models.get(model)
     if cap is None:
         return [{"field": field, "state": "conflict", "reason": "model_missing"} for field in fields]
-    effective = {"n": 1, **params}
+    effective = dict(params) if "num_images" in params else {"n": 1, **params}
     capabilities = cap.get("capabilities")
     if not isinstance(capabilities, dict):
         current = {**effective, "operation": operation, "transparent_format": effective.get("output_format")}
@@ -295,7 +313,7 @@ def check_parameters(catalog: Catalog, model: str, operation: str, params: dict)
                 "state": "supported" if match is True else "conflict" if match is False else "unknown"}
 
     rows = [row("operation", operation, capabilities.get("operations"))]
-    for field in ("size", "quality", "n", "output_format", "background"):
+    for field in wire_fields:
         rows.append(row(field, effective.get(field), capabilities.get(field), check=field in effective))
     transparent = params.get("background") == "transparent"
     formats = capabilities.get("transparent_formats")
@@ -396,28 +414,18 @@ def _legacy_probe_key(endpoint, task):
             "params_sha256": hashlib.sha256(canonical(params)).hexdigest()}
 
 
-def _response_model(body):
-    if len(body) > 64 * 1024:
-        return None
-    try:
-        payload = json.loads(body)
-    except (ValueError, UnicodeError, RecursionError):
-        return None
+def _response_model(payload, requested):
     if not isinstance(payload, dict):
         return None
-    for key in ("model", "actual_model", "response_model"):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-    items = payload.get("data")
-    if isinstance(items, list):
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            for key in ("model", "actual_model", "response_model"):
-                value = item.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value
+    rows = [payload]
+    if isinstance(payload.get("data"), list):
+        rows.extend(item for item in payload["data"] if isinstance(item, dict))
+    for key in ("actual_model", "response_model", "model"):
+        for row in rows:
+            value = row.get(key)
+            if (isinstance(value, str) and value.strip()
+                    and not (key == "model" and value.strip() == requested)):
+                return value.strip()
     return None
 
 
