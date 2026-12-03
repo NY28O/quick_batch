@@ -35,8 +35,17 @@ def _json(body: bytes):
         raise ValueError("网关返回的 JSON 无效") from exc
 
 
-def _operation_match(row, name):
+def _operation_capabilities(row, operation):
     capabilities = row.get("capabilities")
+    if isinstance(capabilities, dict):
+        specific = capabilities.get(operation)
+        if isinstance(specific, dict):
+            return {**capabilities, **specific}
+    return capabilities
+
+
+def _operation_match(row, name):
+    capabilities = _operation_capabilities(row, name)
     return _match(capabilities.get("operations"), name) if isinstance(capabilities, dict) else None
 
 
@@ -299,7 +308,7 @@ def check_parameters(catalog: Catalog, model: str, operation: str, params: dict)
     if cap is None:
         return [{"field": field, "state": "conflict", "reason": "model_missing"} for field in fields]
     effective = dict(params) if "num_images" in params else {"n": 1, **params}
-    capabilities = cap.get("capabilities")
+    capabilities = _operation_capabilities(cap, operation)
     if not isinstance(capabilities, dict):
         current = {**effective, "operation": operation, "transparent_format": effective.get("output_format")}
         rows = [{"field": field, "value": current.get(field), "state": "unknown",

@@ -33,6 +33,22 @@ PARAMETER_REJECTED = "parameter_rejected"
 RATE_LIMIT_WINDOW = 60
 _gateway_guard = Lock()
 _active_gateways = set()
+_gateway_cooldowns = {}
+
+
+def _gateway_key(endpoint):
+    parts = urlsplit(provider.validate_endpoint(endpoint))
+    return (parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), parts.path)
+
+
+def gateway_cooldown_deadline(endpoint):
+    """同一工作台进程内，共用网关的运行沿用冷却截止时间。"""
+    key = _gateway_key(endpoint)
+    with _gateway_guard:
+        now = time.time()
+        for expired in [key for key, deadline in _gateway_cooldowns.items() if deadline <= now]:
+            del _gateway_cooldowns[expired]
+        return _gateway_cooldowns.get(key, 0)
 
 
 def write_json(path, value):
@@ -569,8 +585,8 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                        resume_concurrency=None):
     stop_event = stop_event or Event()
     endpoint = provider.validate_endpoint(plan["endpoint"])
-    parts = urlsplit(endpoint)
-    key = (parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), parts.path)
+    key = _gateway_key(endpoint)
+    workbench = getattr(batch, "batch_dir", None) is not None
     with _gateway_guard:
         if key in _active_gateways:
             raise ValueError("同一网关已有其他运行正在提交")
@@ -631,7 +647,11 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     policy.current = target
                     policy.uncertain()
             policy.resume_manual()
-            if policy.state != "cooldown":
+            shared_deadline = gateway_cooldown_deadline(endpoint) if workbench else 0
+            if shared_deadline > max(time.time(), policy.not_before):
+                policy.not_before = shared_deadline
+                policy.state, policy.reason = "cooldown", "rate_limit"
+            elif policy.state != "cooldown":
                 policy.state, policy.reason = "running", None
         started = time.perf_counter()
         trace = TimingLog(batch.folder, batch_dir=getattr(batch, "batch_dir", None),
@@ -649,8 +669,9 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     if policy.state == "paused":
                         break
                     if not pending:
-                        policy.state, policy.reason, policy.not_before = (
-                            ("paused", PARAMETER_REJECTED, 0) if parameter_halt.held else ("finished", None, 0))
+                        policy.state, policy.reason = (
+                            ("paused", PARAMETER_REJECTED) if parameter_halt.held else ("finished", None))
+                        # 即使此运行没有待发项，同一网关的下一次重跑仍须等待。
                         break
                     if policy.state == "cooldown":
                         publish("cooldown", persist=True)
@@ -702,6 +723,9 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                         auth = policy.reason == "auth"
                         decision = policy.rate_limited(halt[1], explicit=details.get("rate_limit_explicit", False),
                                                        can_escalate=not escalated_in_round)
+                        if workbench and policy.not_before > time.time():
+                            with _gateway_guard:
+                                _gateway_cooldowns[key] = max(policy.not_before, _gateway_cooldowns.get(key, 0))
                         escalated_in_round |= decision["escalated"]
                         if manual:
                             policy.pause_manual()

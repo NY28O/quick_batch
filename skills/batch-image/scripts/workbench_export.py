@@ -3,14 +3,16 @@
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+from PIL import Image
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -162,17 +164,22 @@ def _preview(image):
         buffer.open(QIODevice.OpenModeFlag.ReadOnly)
         reader = QImageReader(buffer)
         size = reader.size()
-        if not size.isValid():
-            return QImage()
-        if size.width() > THUMBNAIL_SIZE.width() or size.height() > THUMBNAIL_SIZE.height():
-            reader.setScaledSize(size.scaled(THUMBNAIL_SIZE, Qt.AspectRatioMode.KeepAspectRatio))
-        return reader.read()
-    except (OSError, ValueError):
+        if size.isValid():
+            if size.width() > THUMBNAIL_SIZE.width() or size.height() > THUMBNAIL_SIZE.height():
+                reader.setScaledSize(size.scaled(THUMBNAIL_SIZE, Qt.AspectRatioMode.KeepAspectRatio))
+            decoded = reader.read()
+            if not decoded.isNull():
+                return decoded
+        with Image.open(BytesIO(payload)) as fallback:
+            fallback.thumbnail((THUMBNAIL_SIZE.width(), THUMBNAIL_SIZE.height()))
+            rgba = fallback.convert("RGBA")
+            return QImage(rgba.tobytes(), rgba.width, rgba.height, QImage.Format.Format_RGBA8888).copy()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return QImage()
 
 
 class ExportPanel(QWidget):
-    def __init__(self, window, page):
+    def __init__(self, window, page, *, compact=False):
         super().__init__(page)
         self.window = window
         self.root = _default_runs()
@@ -190,6 +197,9 @@ class ExportPanel(QWidget):
         self.thumbnail_generation = 0
         self.thumbnail_stop = None
         self.catalog = {}
+        self.compact = compact
+        self.result_picks = ()
+        self.result_labels = {}
         self.icon_queue = QTimer(self)
         self.icon_queue.setSingleShot(True)
         self.icon_queue.setInterval(30)
@@ -199,15 +209,20 @@ class ExportPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         heading = QHBoxLayout()
         heading.addWidget(_text("图片另保存", "saveHeading"), 1)
-        heading.addWidget(_text("范围"))
+        if not compact:
+            heading.addWidget(_text("范围"))
         self.save_scope = QComboBox()
         self.save_scope.setObjectName("saveScope")
         self.save_scope.setAccessibleName("另保存的批次范围")
         for title, key in (("当前批次", "current"), ("全部批次", "all"), ("旧批次", "legacy")):
             self.save_scope.addItem(title, key)
-        if self.extra:
+        if self.extra and not compact:
             self.save_scope.setCurrentIndex(self.save_scope.findData("legacy"))
-        heading.addWidget(self.save_scope)
+        if compact:
+            self.save_scope.setParent(self)
+            self.save_scope.hide()
+        else:
+            heading.addWidget(self.save_scope)
         layout.addLayout(heading)
         body = QHBoxLayout()
         layout.addLayout(body, 1)
@@ -322,6 +337,51 @@ class ExportPanel(QWidget):
         self.notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         details.addWidget(self.notice)
         self.review_items = {}
+        if compact:
+            self.setObjectName("compactSave")
+            layout.setContentsMargins(1, 1, 1, 1)
+            layout.setSpacing(0)
+            heading.setContentsMargins(14, 11, 14, 10)
+            heading_title = heading.takeAt(0).widget()
+            heading_text = QVBoxLayout()
+            heading_text.setSpacing(2)
+            heading_text.addWidget(heading_title)
+            heading_text.addWidget(_text("按所选图片复制到目标目录", "subtle"))
+            heading.addLayout(heading_text, 1)
+            left_layout.parentWidget().hide()
+            main.parentWidget().hide()
+            details.parentWidget().setMaximumWidth(16777215)
+            details.parentWidget().setProperty("exportColumn", False)
+            details.setContentsMargins(14, 9, 14, 10)
+            details.setSpacing(8)
+            self.kind.hide()
+            details.insertWidget(0, _text("图片来源", "exportHeading"))
+            source_switch = QHBoxLayout()
+            source_switch.setSpacing(2)
+            group = QButtonGroup(self)
+            for index in range(self.kind.count()):
+                button = _button(self.kind.itemText(index), "exportSourceTab")
+                button.setCheckable(True)
+                group.addButton(button, index)
+                source_switch.addWidget(button, 1)
+            group.button(self.kind.currentIndex()).setChecked(True)
+            group.idClicked.connect(self.kind.setCurrentIndex)
+            self.kind.currentIndexChanged.connect(lambda i: group.button(i).setChecked(True))
+            details.insertLayout(1, source_switch)
+            self.destination.setObjectName("exportPath")
+            self.directory.setText("选择…")
+            details.removeWidget(self.destination)
+            details.removeWidget(self.directory)
+            dest_line = QHBoxLayout()
+            dest_line.setSpacing(6)
+            dest_line.addWidget(self.destination, 1)
+            dest_line.addWidget(self.directory)
+            details.insertLayout(details.indexOf(self.overview), dest_line)
+            self.clear.hide()
+            self.remove.hide()
+            self.overview.setChecked(False)
+            self.overview.hide()
+            self.setMinimumWidth(186)
 
         self.setStyleSheet("""
             QFrame[exportColumn="true"] { border: 1px solid #30323a; border-radius: 8px; }
@@ -339,7 +399,18 @@ class ExportPanel(QWidget):
             QScrollBar::handle:vertical { background: #444653; min-height: 24px; border-radius: 4px; }
             QScrollBar::sub-line:vertical, QScrollBar::add-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
+            QWidget#compactSave { background:#181a21; border:1px solid #2a2d38; border-radius:8px; }
+            QWidget#compactSave QFrame, QWidget#compactSave QLabel { background:transparent; }
+            QWidget#compactSave QLabel#exportPath { background:#111216; border:1px solid #333646;
+                                                     padding:6px 7px; border-radius:5px; }
+            QWidget#compactSave QTreeWidget#exportReview { background:#181a21; border:0; border-top:1px solid #2a2d38;
+                                                           border-radius:0; padding:0; }
+            QWidget#compactSave QTreeWidget#exportReview::item { min-height:44px; border-bottom:1px solid #2a2d38; }
+            QPushButton#exportSourceTab { background:#14161b; color:#a0a6b7; padding:4px 3px; font-size:12px; }
+            QPushButton#exportSourceTab:checked { background:#303151; border-color:#494b82; color:#e1e1ff; }
         """)
+        if compact:
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.refresh.clicked.connect(self.update_catalog)
         self.add_batch.clicked.connect(self.pick_batch)
         self.search.textChanged.connect(self.render_batches)
@@ -412,6 +483,31 @@ class ExportPanel(QWidget):
             combo.blockSignals(False)
         self.change_kind()
 
+    def set_result_selection(self, rows):
+        """紧凑栏只显示左侧已选结果中与当前来源相符的图片。"""
+        if not self.compact:
+            return
+        self.result_picks = rows
+        if rows and all(row["selected"] and not row["needs_alignment"] for row in rows) and self.active_kind != "raw":
+            self.kind.setCurrentIndex(self.kind.findData("raw"))
+        if self._sync_result_picks():
+            self.refresh_picks()
+
+    def _sync_result_picks(self):
+        if not self.compact:
+            return False
+        field = "raw_path" if self.active_kind == "raw" else "restored_path"
+        self.result_labels = {Path(row[field]): row["source_name"] for row in self.result_picks
+                              if row.get(field) and (field != "raw_path" or row["selected"])}
+        entry = self.rows.get(self.save_batch)
+        target = {image.artifact_id: (self.save_batch, image) for image in (entry.images if entry else ())
+                  if image.source in self.result_labels}
+        if self.selected == target:
+            return False
+        self.selected.clear()
+        self.selected.update(target)
+        return True
+
     def update_catalog(self):
         if self.loading or self.exporting:
             self.pending_refresh = True
@@ -439,6 +535,7 @@ class ExportPanel(QWidget):
                     selected[key] = current[key]
                 else:
                     del selected[key]
+            self._sync_result_picks()
             self.thumbnail_generation += 1
             if self.thumbnail_stop is not None:
                 self.thumbnail_stop.set()
@@ -678,16 +775,19 @@ class ExportPanel(QWidget):
             entry = self.rows.get(path)
             if entry is None:
                 continue
-            group = QTreeWidgetItem(self.review, [f"{entry.name} · {len(batches[path])} 张"])
-            group.setToolTip(0, entry.name)
+            group = self.review if self.compact else QTreeWidgetItem(self.review, [f"{entry.name} · {len(batches[path])} 张"])
+            if not self.compact:
+                group.setToolTip(0, entry.name)
             for key, image in batches[path]:
-                child = QTreeWidgetItem(group, [f"{image.task_id} · {image.source.name}"])
+                label = self.result_labels.get(image.source, image.task_id)
+                child = QTreeWidgetItem(group, [f"{label} · {image.source.name}"])
                 child.setToolTip(0, str(image.source))
                 child.setData(0, USER_ROLE, key)
                 self.review_items[key] = child
                 if key == preserved:
                     self.review.setCurrentItem(child)
-            group.setExpanded(True)
+            if not self.compact:
+                group.setExpanded(True)
         self.review.verticalScrollBar().setValue(scroll)
         self.review.setUpdatesEnabled(True)
         self.update_actions()
@@ -711,10 +811,10 @@ class ExportPanel(QWidget):
         for _ in range(18):
             if item is None:
                 break
-            if item.parent() is not None:
+            if item.parent() is not None or self.compact:
                 key = item.data(0, USER_ROLE)
-                _, image = self.selected[key]
-                jobs[key] = image
+                if entry := self.selected.get(key):
+                    jobs[key] = entry[1]
             item = self.review.itemBelow(item)
         work = {}
         for key, image in jobs.items():
@@ -857,8 +957,35 @@ class ExportPanel(QWidget):
 
 
 def build_export(window, page):
-    panel = ExportPanel(window, page)
-    page.content.addWidget(panel, 2)
+    splitter = getattr(page, "restore_splitter", None)
+    panel = ExportPanel(window, page, compact=splitter is not None)
+    if splitter is not None:
+        splitter.addWidget(panel)
+        splitter.setCollapsible(1, False)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([898, 288])
+        page.set_result_selection = panel.set_result_selection
+        history = None
+
+        def open_history():
+            nonlocal history
+            if history is None:
+                history = QDialog(page)
+                history.setWindowTitle("历史批次 · 图片另保存")
+                history.resize(920, 590)
+                layout = QVBoxLayout(history)
+                picker = ExportPanel(window, page)
+                layout.addWidget(picker)
+                history.picker = picker
+            picker = history.picker
+            if picker.active_kind != "legacy":
+                picker.save_scope.setCurrentIndex(picker.save_scope.findData("all"))
+            picker.update_catalog()
+            history.open()
+
+        page.open_save_history = open_history
+    else:
+        page.content.addWidget(panel, 2)
     page.set_save_batch = panel.set_save_batch
     page.refresh_save = panel.update_catalog
     previous = getattr(page, "on_enter", None)

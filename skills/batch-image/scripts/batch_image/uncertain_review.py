@@ -11,15 +11,15 @@ import time
 from PIL import Image
 
 from .manifest import canonical, read_json, read_source, sha, valid_int
-from .runner import VALID_STATES, expected_image_count
-from .submission import WorkbenchRun, _task, execute_run, preview_run
+from .runner import VALID_STATES, expected_image_count, gateway_cooldown_deadline
+from .submission import WorkbenchRun, _task, execute_run, preview_run, run_status
 from .workbench import (
     _RUN_ID, _artifact_identity, _checked, _records, _verify, batch_operation,
     load_candidate_snapshot, load_run_snapshot,
 )
 
 
-_REVIEWABLE = {"uncertain", "sending"}
+_REVIEWABLE = {"uncertain", "sending", "failed", "blocked"}
 _OUTPUT_NAME = re.compile(r"(?P<ordinal>[0-9]{3})\.(?P<ext>png|jpg|webp)\Z")
 _FORMAT = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP"}
 REVIEW_REASONS = {
@@ -34,8 +34,20 @@ REVIEW_REASONS = {
     "output_count_conflict": "回图数量、序号或请求记录不一致",
     "response_conflict": "请求记录的 HTTP 状态与本地回图不一致",
     "completion_unverified": "已找到足量回图，但缺少响应完成记录",
+    "retryable_rate_limit": "网关明确限流，且本地没有回图，可在冷却后重跑",
+    "acceptance_unconfirmed": "接单状态不明，请先核对网关记录",
+    "request_rejected": "网关拒绝请求，请检查模型与参数",
+    "auth_rejected": "网关认证失败，请检查密钥",
+    "output_io_error": "本地保存失败，请先检查目标目录",
+    "input_unavailable_or_changed": "本地输入不可用或已变更，请检查原图",
 }
 RETRY_WARNING = "原请求可能已被网关受理并计费；重跑会发送新请求并可能重复计费。"
+
+
+class AutoRetryCooldown(ValueError):
+    def __init__(self, deadline):
+        super().__init__("网关尚在冷却中")
+        self.deadline = deadline
 
 
 def _context(batch_dir, run_id):
@@ -204,7 +216,7 @@ def _local_outputs(batch, task, state, registered, completed):
             seen.add(ordinal)
 
     status = state.get("http_status")
-    if status is not None and not valid_int(status, 200, 299):
+    if status is not None and not valid_int(status, 200, 299) and (registered or explicit):
         problem = "response_conflict"
     elif count_conflict:
         problem = "output_count_conflict"
@@ -218,29 +230,61 @@ def _local_outputs(batch, task, state, registered, completed):
     return expected, [valid[index] for index in sorted(valid)], problem
 
 
+def _auto_retryable(batch, task, state, registered, valid, reason):
+    # HTTP 429 本身不足以证明未开始生成。只信任网关明确的限流拒绝。
+    return (state["state"] == "uncertain" and state.get("reason") == "rate_limited"
+            and state.get("http_status") == 429 and state.get("rate_limit_explicit") is True
+            and not registered and not valid and reason == "incomplete_output"
+            and not state.get("outputs") and not state.get("saved_images")
+            and not _checked(batch.images / task["id"], missing_ok=True).exists())
+
+
+def _review_reason(state, reason, retryable):
+    if reason != "incomplete_output":
+        return reason
+    if retryable:
+        return "retryable_rate_limit"
+    if state.get("http_status") in (401, 403):
+        return "auth_rejected"
+    previous = state.get("reason")
+    if previous in ("parameter_rejected", "request_rejected"):
+        return "request_rejected"
+    if previous in ("output_io_error", "input_unavailable_or_changed"):
+        return previous
+    if (state["state"] == "sending" or previous in
+            ("no_confirmed_response", "previous_process_interrupted", "state_record_missing",
+             "unexpected_http_status", "rate_limited")):
+        return "acceptance_unconfirmed"
+    return reason
+
+
 def review_uncertain(batch_dir, run_id, selected_ids=None):
-    """只核查已持久化资料。待核查但不完整时保留原请求和产物。"""
+    """只核查已持久化资料，列出尚未由后续重跑接手的未解决项。"""
     batch_dir = _checked(Path(batch_dir))
     with batch_operation(batch_dir):
         batch, _, candidate, tasks = _context(batch_dir, run_id)
         chosen = list(tasks) if selected_ids is None else _chosen(selected_ids, tasks)
         registered = _registry_by_task(batch_dir, run_id)
         completed = _completed_response_records(batch.folder)
+        superseded = {task_id for child in _initialized_runs(batch_dir, run_id)
+                      if _retry_parent(child) == run_id for task_id in child["selected_ids"]}
         rows = []
         for task_id in chosen:
             task = tasks[task_id]
             state = _state(batch, task)
-            if state["state"] not in _REVIEWABLE:
+            if state["state"] not in _REVIEWABLE or task_id in superseded:
                 continue
-            expected, valid, reason = _local_outputs(batch, task, state, registered.get(task_id, []),
-                                                      completed.get(task_id))
-            if reason is None:
+            task_records = registered.get(task_id, [])
+            expected, valid, reason = _local_outputs(batch, task, state, task_records, completed.get(task_id))
+            retryable = _auto_retryable(batch, task, state, task_records, valid, reason)
+            if reason is None or retryable:
                 try:
                     _verify(candidate, [task_id])
                 except (OSError, ValueError):
                     reason = "source_unverified"
+                    retryable = False
             promoted = reason is None
-            review_reason = reason or "complete_output"
+            review_reason = "complete_output" if promoted else _review_reason(state, reason, retryable)
             if promoted:
                 details = {key: value for key, value in state.items() if key not in
                            {"id", "state", "updated_at", "reason", "expected_images", "saved_images", "outputs"}}
@@ -251,12 +295,18 @@ def review_uncertain(batch_dir, run_id, selected_ids=None):
                 })
                 batch.set(task, "done", **details)
             rows.append({
-                "id": task_id, "state": "done" if promoted else "uncertain",
+                "id": task_id, "state": "done" if promoted else "uncertain", "original_state": state["state"],
                 "review_reason": review_reason, "message": REVIEW_REASONS[review_reason],
                 "expected_images": expected, "valid_images": len(valid), "previous_reason": state.get("reason"),
+                "retryable": retryable, "manual_retryable": not promoted and review_reason != "source_unverified",
+                "http_status": state.get("http_status"),
             })
         promoted = sum(row["state"] == "done" for row in rows)
         return {"run_id": run_id, "rows": rows, "promoted": promoted, "remaining": len(rows) - promoted}
+
+
+def _retry_parent(run):
+    return run.get("retry_of", run.get("scheduler", {}).get("source_run_id"))
 
 
 def _initialized_runs(batch_dir, source_run_id):
@@ -283,7 +333,7 @@ def _initialized_runs(batch_dir, source_run_id):
             child = load_run_snapshot(batch_dir, folder.name)
             if not isinstance(child.get("scheduler"), dict) or not isinstance(child.get("selected_ids"), list):
                 raise ValueError("运行关联记录无效")
-            if child["scheduler"].get("source_run_id") == source_run_id:
+            if _retry_parent(child) == source_run_id:
                 plan = WorkbenchRun(batch_dir, folder.name).load()
                 if [task["id"] for task in plan["requests"]] != child["selected_ids"]:
                     raise ValueError("运行的任务记录不一致")
@@ -292,13 +342,13 @@ def _initialized_runs(batch_dir, source_run_id):
             raise ValueError(f"无法核对重跑运行历史：{folder.name[:8]}") from exc
 
 
-def _validate_source_retry(batch_dir, source_run_id, selected_ids, endpoint):
+def _validate_source_retry(batch_dir, source_run_id, selected_ids, endpoint, *, auto_retry=False):
     batch, run, candidate, tasks = _context(batch_dir, source_run_id)
     selected = _chosen(selected_ids, tasks)
     if endpoint != run["scheduler"]["endpoint"]:
         raise ValueError("重跑须使用来源运行的网关地址")
     for child in _initialized_runs(batch_dir, source_run_id):
-        if child.get("scheduler", {}).get("source_run_id") == source_run_id:
+        if _retry_parent(child) == source_run_id:
             overlap = [task_id for task_id in selected if task_id in child["selected_ids"]]
             if overlap:
                 raise ValueError(f"任务 {', '.join(overlap)} 已经创建重跑，请选择已有运行 {child['run_id'][:8]}")
@@ -310,27 +360,50 @@ def _validate_source_retry(batch_dir, source_run_id, selected_ids, endpoint):
         state = _state(batch, item)
         if state["state"] not in _REVIEWABLE:
             raise ValueError(f"{task_id} 不再是待核查任务")
-        _, _, reason = _local_outputs(batch, item, state, registered.get(task_id, []), completed.get(task_id))
+        task_records = registered.get(task_id, [])
+        _, valid, reason = _local_outputs(batch, item, state, task_records, completed.get(task_id))
         if reason is None:
             raise ValueError(f"{task_id} 已在本地保存完整结果，请先执行检测")
+        if auto_retry and not _auto_retryable(batch, item, state, task_records, valid, reason):
+            raise ValueError(f"{task_id} 不再符合自动重跑条件")
     return run
 
 
-def preview_uncertain_retry(batch_dir, run_id, selected_ids, gateway):
+def preview_uncertain_retry(batch_dir, run_id, selected_ids, gateway, *, auto_retry=False):
     """检查选中的待核查任务并获取最新网关能力，不发改图请求。"""
     batch_dir = _checked(Path(batch_dir))
     with batch_operation(batch_dir):
-        run = _validate_source_retry(batch_dir, run_id, selected_ids, gateway.endpoint)
+        run = _validate_source_retry(batch_dir, run_id, selected_ids, gateway.endpoint, auto_retry=auto_retry)
         catalog = gateway.discover()
+        for name in ("route_alias", "route_config_identity"):
+            original = run["scheduler"].get(name)
+            if auto_retry and original is not None and original != getattr(catalog, name, None):
+                raise ValueError("网关路由已变更，请恢复原路由后自动重跑")
         preview = preview_run(batch_dir, selected_ids, gateway.endpoint, catalog,
                               run["model"], run["background"], run["scheduler"]["user_limit"],
                               run_params=run.get("run_params"), frozen_wire_by_id=run.get("wire_by_id"))
     return {**preview, "source_run_id": run_id, "retry_warning": RETRY_WARNING}
 
 
-def validate_retry_launch(batch_dir, source_run_id, preview):
+def retry_cooldown_deadline(batch_dir, run_id, endpoint):
+    """同一网关沿用进程内及本批次持久化的冷却。"""
+    current = load_run_snapshot(batch_dir, run_id)
+    if current["scheduler"]["endpoint"] != endpoint:
+        raise ValueError("重跑须使用来源运行的网关地址")
+    runs = [current, *_initialized_runs(batch_dir, run_id)]
+    saved = (run_status(batch_dir, row["run_id"])["scheduler"]["not_before"]
+             for row in runs if row["scheduler"].get("endpoint") == endpoint)
+    return max(gateway_cooldown_deadline(endpoint), max(saved, default=0))
+
+
+def validate_retry_launch(batch_dir, source_run_id, preview, *, auto_retry=False):
     """由 execute_run 在创建运行前、持有批次锁时调用。"""
-    run = _validate_source_retry(batch_dir, source_run_id, preview["selected_ids"], preview["endpoint"])
+    run = _validate_source_retry(batch_dir, source_run_id, preview["selected_ids"], preview["endpoint"],
+                                 auto_retry=auto_retry)
+    if auto_retry:
+        deadline = retry_cooldown_deadline(batch_dir, source_run_id, preview["endpoint"])
+        if deadline > time.time():
+            raise AutoRetryCooldown(deadline)
     if (preview["model"] != run["model"] or preview["background"] != run["background"]
             or preview.get("run_params") != run.get("run_params")
             or preview["user_limit"] != run["scheduler"]["user_limit"]
@@ -339,11 +412,11 @@ def validate_retry_launch(batch_dir, source_run_id, preview):
     return run.get("wire_by_id")
 
 
-def execute_uncertain_retry(batch_dir, preview, gateway, *, stop_event=None, on_event=None):
+def execute_uncertain_retry(batch_dir, preview, gateway, *, stop_event=None, on_event=None, auto_retry=False):
     """提交已确认的重跑。原运行、原状态和原请求记录保持不变。"""
     source_run_id = preview.get("source_run_id")
     if not isinstance(source_run_id, str):
         raise ValueError("缺少来源运行")
     confirmed = {key: value for key, value in preview.items() if key not in {"source_run_id", "retry_warning"}}
     return execute_run(batch_dir, confirmed, gateway, stop_event=stop_event, on_event=on_event,
-                       source_run_id=source_run_id)
+                       source_run_id=source_run_id, auto_retry=auto_retry)

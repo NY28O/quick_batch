@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 from threading import Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -49,14 +50,19 @@ class ModelParameterUiTests(unittest.TestCase):
         self.page.invalidate_check()
         self.assertEqual(self.page.model_list_state.text(), "模型列表已更新")
         self.assertIn("未检查", self.page.local_check_state.text())
-        self.assertIn("未试跑", self.page.pilot_state.text())
+        from PySide6.QtWidgets import QPushButton
+
+        self.assertFalse(any("试跑" in button.text() for button in self.page.page.findChildren(QPushButton)))
 
     def test_parameter_rejection_shows_both_actions_in_task_row(self):
-        self.page.tasks.insertRow(0)
-        self.page.rows["3-5"] = 0
+        from workbench_submit import DETAIL
+
+        self._ready_submit()
         self.page.show_row({"id": "3-5", "state": "failed", "http_status": 400,
                             "reason": "parameter_rejected"})
-        text = self.page.tasks.item(0, 4).text()
+        row = self.page.rows["3-5"]
+        self.page.show_task_detail(row, DETAIL)
+        text = self.page.tasks.cellWidget(row + 1, 0).toPlainText()
         for expected in ("当前路由不接受透明背景参数", "改用网关默认", "更换模型"):
             self.assertIn(expected, text)
 
@@ -82,10 +88,11 @@ class ModelParameterUiTests(unittest.TestCase):
         buttons = self._ready_submit()
         buttons["resolution", "2K"].click()
         buttons["ratio", "16:9"].click()
+        self.assertIn("2048 × 1152", self.page.parameter_button.text())
         self.assertIn("2048×1152", self.page.parameter_panel.notes["resolution"].text())
         self.page.preview(False)
         self.assertIn("size=2048x1152", self.page.details.toPlainText())
-        self.assertIn("待试跑", self.page.pilot_state.text())
+        self.assertIn("未验证", self.page.details.toPlainText())
 
     def test_default_can_be_selected_again_and_omits_the_wire_field(self):
         buttons = self._ready_submit(capabilities={"operations": ["edit"], "background": ["opaque"]})
@@ -114,7 +121,8 @@ class ModelParameterUiTests(unittest.TestCase):
         self.assertNotIn("quality=low", self.page.details.toPlainText())
 
     def test_confirmation_displays_provider_specific_wire_fields(self):
-        from PySide6.QtWidgets import QMessageBox
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QFrame, QPlainTextEdit, QPushButton
 
         buttons = self._ready_submit(model="minimax-h3-image", capabilities={
             "operations": ["edit"], "image_size": ["2720x1536"], "aspect_ratio": ["16:9"],
@@ -122,10 +130,39 @@ class ModelParameterUiTests(unittest.TestCase):
         buttons["resolution", "2K"].click()
         buttons["ratio", "16:9"].click()
         buttons["n", 2].click()
-        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question:
+        seen = {}
+
+        def inspect_and_close():
+            preview = self.page.page.findChild(QFrame, "sendPreview")
+            try:
+                if preview is None:
+                    return
+                seen["side_by_side"] = (preview.isVisible() and self.page.tasks.isVisible()
+                                        and preview.mapTo(self.window, preview.rect().topLeft()).x()
+                                        > self.page.tasks.mapTo(self.window, self.page.tasks.rect().topLeft()).x())
+                buttons = {button.text(): button for button in preview.findChildren(QPushButton)}
+                seen["can_send"] = buttons["确认发送"].isEnabled()
+                buttons["查看参数明细"].click()
+                details = preview.findChild(QPlainTextEdit)
+                if details.isVisible():
+                    seen["details"] = details.toPlainText()
+            finally:
+                if preview:
+                    next(button for button in preview.findChildren(QPushButton)
+                         if button.text() == "返回检查").click()
+                elif modal := self.app.activeModalWidget():
+                    modal.reject()
+
+        self.window.resize(1440, 758)
+        self.window.set_page("submit")
+        self.window.show()
+        with patch("workbench_submit.execute_run") as execute:
+            QTimer.singleShot(0, inspect_and_close)
             self.page.preview(True)
-        self.assertTrue(question.called, self.page.status.text())
-        text = question.call_args.args[2]
+            execute.assert_not_called()
+        self.assertTrue(seen.get("can_send"), self.page.status.text())
+        self.assertTrue(seen.get("side_by_side"))
+        text = seen.get("details", "")
         self.assertIn("image_size=2720x1536", text)
         self.assertIn("aspect_ratio=16:9", text)
         self.assertIn("num_images=2", text)
@@ -143,27 +180,55 @@ class ModelParameterUiTests(unittest.TestCase):
 
     def test_compact_window_leaves_parameter_buttons_clickable(self):
         from PySide6.QtCore import QPoint
-        from PySide6.QtWidgets import QScrollArea
 
         buttons = self._ready_submit(model="gpt-image-2.6-flare-tokenhub")
         self.window.resize(840, 600)
         self.window.set_page("submit")
         self.window.show()
         self.app.processEvents()
+        self.assertTrue(self.page.send.isVisible())
+        self.assertTrue(self.window.rect().contains(self.page.send.mapTo(self.window, QPoint(0, 0))))
+        self.page.parameter_button.click()
+        self.app.processEvents()
+        popup = self.page.parameter_popup
+        self.assertTrue(popup.isVisible())
+        self.page.advanced_parameters.click()
+        self.app.processEvents()
         button = buttons["ratio", "16:9"]
         self.assertGreaterEqual(button.height(), button.minimumSizeHint().height())
-        viewport = self.page.page.findChild(QScrollArea).viewport()
         last_button = buttons["output_format", "webp"]
-        self.assertLessEqual(last_button.mapTo(viewport, QPoint(last_button.width(), 0)).x(), viewport.width())
+        self.assertLessEqual(last_button.mapTo(popup, QPoint(last_button.width(), 0)).x(), popup.width())
         buttons["resolution", "2K"].click()
         button.click()
+        popup.hide()
         self.page.preview(False)
         self.assertIn("size=2048x1152", self.page.details.toPlainText())
 
-    def test_probe_displays_reported_model_and_route_change_invalidates_it(self):
+    def test_compact_window_keeps_send_confirmation_in_the_visible_footer(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QPushButton
+
+        self._ready_submit()
+        self.window.resize(840, 600)
+        self.window.set_page("submit")
+        self.window.show()
+        self.app.processEvents()
+        seen = {}
+
+        def choose():
+            buttons = self.page.page.findChildren(QPushButton)
+            seen["visible"] = any(button.text() == "确认发送" and button.isVisible() and button.isEnabled()
+                                  and self.window.rect().contains(button.mapTo(self.window, button.rect().bottomRight()))
+                                  for button in buttons)
+            next(button for button in self.page.send_preview.findChildren(QPushButton)
+                 if button.text() == "返回检查").click()
+
+        QTimer.singleShot(0, choose)
+        self.page.send.click()
+        self.assertTrue(seen.get("visible"))
+
+    def test_route_change_requires_fresh_preview_and_preview_never_sends(self):
         from PIL import Image
-        from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QMessageBox
 
         model = "gpt-image-2.6-sunburst-tokenhub"
         route = ["provider-a"]
@@ -177,9 +242,11 @@ class ModelParameterUiTests(unittest.TestCase):
                 pass
 
             def respond(self, body):
+                content = json.dumps(body).encode()
                 self.send_response(200)
+                self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
-                self.wfile.write(json.dumps(body).encode())
+                self.wfile.write(content)
 
             def do_GET(self):
                 calls.append(("GET", self.path))
@@ -191,15 +258,15 @@ class ModelParameterUiTests(unittest.TestCase):
                 self.respond({"model": "actual-image-model", "data": [{"b64_json": encoded}]})
 
         def wait():
-            for _ in range(300):
-                if not self.window._jobs:
-                    return
-                QTest.qWait(10)
-            self.fail("等待网关操作超时")
+            deadline = time.monotonic() + 12
+            while self.window._jobs and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertFalse(self.window._jobs, f"等待网关操作超时：{self.page.status.text()}")
 
         buttons = self._ready_submit(model=model)
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            worker = Thread(target=server.serve_forever, daemon=True)
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             worker.start()
             try:
                 self.page.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
@@ -207,29 +274,26 @@ class ModelParameterUiTests(unittest.TestCase):
                 self.page.discover()
                 wait()
                 self.assertEqual(self.page.model_list_state.text(), "模型列表已更新")
-                self.assertIn("未试跑", self.page.pilot_state.text())
                 buttons["quality", "high"].click()
                 self.page.preview(False)
-                self.assertIn("待试跑", self.page.pilot_state.text())
+                self.assertIn("未验证", self.page.details.toPlainText())
                 self.assertFalse(any(method == "POST" for method, _ in calls))
-                self.page.tasks.selectRow(0)
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-                    self.page.probe_selected()
+
+                # 预览使用已读取的 provider-a；网关在确认前改用 provider-b，禁止发送旧预览。
+                route[0] = "provider-b"
+                with patch.object(self.page, "confirm_send", return_value=True):
+                    self.page.preview(True)
+                    wait()
+                self.assertIn("网关能力或提交设置已变更", self.page.status.text())
+                self.assertFalse(any(method == "POST" for method, _ in calls))
+                self.page.discover()
+                wait()
+                with patch.object(self.page, "confirm_send", return_value=True):
+                    self.page.preview(True)
                     wait()
                 post = [body for method, body in calls if method == "POST"]
                 self.assertEqual(len(post), 1)
                 self.assertIn(b'name="quality"\r\n\r\nhigh\r\n', post[0])
-                self.assertIn("当前设置已试跑", self.page.pilot_state.text())
-                self.assertIn("上次试跑实际使用的模型", self.page.status.text())
-                self.assertIn("actual-image-model", self.page.status.text())
-                self.assertIn("下次实际路由可能不同", self.page.status.text())
-                route[0] = "provider-b"
-                self.page.discover()
-                wait()
-                self.page.preview(False)
-                self.assertIn("待试跑", self.page.pilot_state.text())
-                self.assertNotIn("actual-image-model", self.page.details.toPlainText())
-                self.assertEqual([method for method, _ in calls].count("POST"), 1)
             finally:
                 server.shutdown()
                 worker.join()

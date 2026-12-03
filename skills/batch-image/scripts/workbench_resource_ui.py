@@ -3,17 +3,19 @@
 from collections import defaultdict
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
+    QPushButton, QSizePolicy, QSplitter, QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from batch_image.workbench import list_batch_choices, list_workbench_runs
 from batch_image.workbench_resources import cleanup_resources, list_resources
 
 
 KINDS = {"raw": "模型原始返回", "restore": "恢复稿", "compare": "并排对照", "exports": "已导出"}
+COLORS = dict(zip(KINDS, ("#7778ec", "#55a997", "#ddae62", "#7892b8")))
 STATUSES = {
     "present": "可用", "missing": "已缺失", "replaced": "文件已被替换或修改",
     "unavailable": "文件或路径无法核对", "busy": "正在使用", "protected_source": "原图库受保护",
@@ -25,9 +27,10 @@ _USER = Qt.ItemDataRole.UserRole
 
 
 def _size(n):
-    return f"{n:,} 字节" if n < 1024 else (
-        f"{n / 1024:,.1f} KiB" if n < 1024 ** 2 else f"{n / (1024 ** 2):,.1f} MiB"
-    )
+    for unit, step in (("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)):
+        if n >= step:
+            return f"{n / step:,.1f} {unit}"
+    return f"{n:,} 字节"
 
 
 def _summary(rows):
@@ -35,11 +38,37 @@ def _summary(rows):
     return f"{count} 个文件", _size(sum(row["current_size"] for row in rows))
 
 
+def _path_cells(path, batch, run=None):
+    if not path:
+        return ""
+    path = Path(path)
+    tail = batch / "runs" / run if run else batch
+    if path.is_relative_to(tail):
+        return "…\\" + "\\".join([tail.name, *path.relative_to(tail).parts])
+    return str(path)
+
+
 class _ResourceTree(QTreeWidget):
     def __init__(self):
         super().__init__()
         self.setIndentation(30)
-        self.setStyleSheet("QTreeWidget::item { min-height: 26px; }")
+        self.setStyleSheet("""
+            QTreeWidget { background:#181a21; border:0; padding:0; border-radius:0; }
+            QTreeWidget::item { min-height:38px; border-bottom:1px solid #292b35; }
+            QTreeWidget::item:selected { background:#282940; color:#f1f1f5; }
+            QHeaderView::section { background:#20222d; border-bottom:1px solid #2a2d38; }
+        """)
+        self.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.header().setStretchLastSection(True)
+        self._initial_widths = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = self.viewport().width()
+        if not self._initial_widths and width >= 300:
+            self._initial_widths = True
+            for index, ratio in enumerate((.41, .14, .13)):
+                self.setColumnWidth(index, int(width * ratio))
 
     def drawBranches(self, painter, rect, index):
         if not self.model().hasChildren(index):
@@ -66,21 +95,57 @@ class _ResourceTree(QTreeWidget):
             painter.restore()
 
 
+class _SpaceMeter(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(8)
+        self.values = {}
+        self.setAccessibleName("各类已登记产物的占用比例")
+
+    def set_values(self, values):
+        self.values = values
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect())
+        track = QPainterPath()
+        track.addRoundedRect(rect, 4, 4)
+        painter.fillPath(track, QColor("#2a2d38"))
+        painter.setClipPath(track)
+        total = sum(self.values.values())
+        left = 0.0
+        if total:
+            for kind, color in COLORS.items():
+                width = rect.width() * self.values.get(kind, 0) / total
+                if width:
+                    painter.fillRect(QRectF(left, 0, max(0, width - 1), rect.height()), QColor(color))
+                    left += width
+
+
 class ResourcePanel(QWidget):
     def __init__(self, window, parent=None):
         super().__init__(parent)
         self.window = window
         self.rows = {}
         self.visible_rows = []
+        self.batch_labels = {}
+        self.run_labels = {}
         self.busy = False
         self.pending_refresh = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
         filters = QHBoxLayout()
         self.batch_filter = QComboBox()
+        self.batch_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.batch_filter.setMinimumContentsLength(12)
+        self.batch_filter.setMaximumWidth(162)
         self.batch_filter.addItem("全部批次")
         self.kind_filter = QComboBox()
+        self.kind_filter.setMaximumWidth(136)
         self.kind_filter.addItem("全部类型")
         for kind, title in KINDS.items():
             self.kind_filter.addItem(title, kind)
@@ -88,34 +153,147 @@ class ResourcePanel(QWidget):
         self.refresh.clicked.connect(self.reload)
         self.batch_filter.currentIndexChanged.connect(self._render)
         self.kind_filter.currentIndexChanged.connect(self._render)
-        filters.addWidget(self.batch_filter, 1)
-        filters.addWidget(self.kind_filter, 1)
+        filters.addWidget(self.batch_filter)
+        filters.addWidget(self.kind_filter)
         filters.addWidget(self.refresh)
+        filters.addStretch(1)
+        self.scope_count = QLabel("当前范围：0 个可用文件")
+        self.scope_count.setObjectName("subtle")
+        filters.addWidget(self.scope_count)
         layout.addLayout(filters)
 
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("resourceSplitter")
+        splitter.setHandleWidth(12)
+        splitter.setChildrenCollapsible(False)
+        list_panel = QFrame()
+        list_panel.setObjectName("resourceList")
+        list_panel.setStyleSheet("""
+            QFrame#resourceList { background:#181a21; border:1px solid #2a2d38; border-radius:8px; }
+            QFrame#resourceList QLabel { background:transparent; }
+        """)
+        list_layout = QVBoxLayout(list_panel)
+        list_layout.setContentsMargins(1, 1, 1, 1)
+        list_layout.setSpacing(0)
+        list_heading = QHBoxLayout()
+        list_heading.setContentsMargins(14, 12, 14, 12)
+        title = QLabel("产物列表")
+        title.setStyleSheet("font-size:16px; font-weight:650;")
+        list_heading.addWidget(title, 1)
+        hierarchy = QLabel("按批次、运行与产物分组")
+        hierarchy.setObjectName("subtle")
+        list_heading.addWidget(hierarchy)
+        list_layout.addLayout(list_heading)
         self.tree = _ResourceTree()
         self.tree.setHeaderLabels(["批次 / 运行 / 产物", "状态 / 数量", "占用", "路径"])
-        self.tree.setColumnWidth(0, 210)
-        self.tree.setColumnWidth(1, 118)
-        self.tree.setColumnWidth(2, 100)
+        self.tree.setColumnWidth(0, 196)
+        self.tree.setColumnWidth(1, 84)
+        self.tree.setColumnWidth(2, 82)
         self.tree.itemChanged.connect(self._buttons)
         self.tree.currentItemChanged.connect(self._buttons)
-        layout.addWidget(self.tree, 1)
+        list_layout.addWidget(self.tree, 1)
+        guard = QLabel("清理仅作用于已登记产物，保留原图库、候选、请求历史和未登记文件。")
+        guard.setObjectName("subtle")
+        guard.setWordWrap(True)
+        guard.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        guard.setContentsMargins(14, 9, 12, 9)
+        guard.setStyleSheet("border-top:1px solid #2a2d38;")
+        list_layout.addWidget(guard)
+        splitter.addWidget(list_panel)
 
-        actions = QHBoxLayout()
+        side = QFrame()
+        side.setObjectName("resourceSpace")
+        side.setMinimumWidth(195)
+        side.setStyleSheet("QFrame#resourceSpace {background:#181a21; border:1px solid #2a2d38; border-radius:8px;}"
+                           "QFrame#resourceSpace QLabel {background:transparent;}")
+        detail = QVBoxLayout(side)
+        detail.setContentsMargins(14, 12, 14, 10)
+        detail.setSpacing(8)
+        space_heading = QLabel("空间占用")
+        space_heading.setStyleSheet("font-size:16px; font-weight:650;")
+        detail.addWidget(space_heading)
+        self.space_total = QLabel("0 字节")
+        self.space_total.setStyleSheet("font-size:30px; font-weight:650;")
+        detail.addWidget(self.space_total)
+        scope = QLabel("当前筛选范围 · 已登记产物")
+        scope.setObjectName("subtle")
+        detail.addWidget(scope)
+        self.space_meter = _SpaceMeter()
+        detail.addWidget(self.space_meter)
+        self.space_kinds = {}
+        for kind, name in KINDS.items():
+            metrics = QHBoxLayout()
+            dot = QFrame()
+            dot.setFixedSize(7, 7)
+            dot.setStyleSheet(f"background:{COLORS[kind]}; border-radius:2px;")
+            metrics.addWidget(dot)
+            metrics.addWidget(QLabel(name), 1)
+            amount = QLabel("0 字节")
+            metrics.addWidget(amount)
+            detail.addLayout(metrics)
+            self.space_kinds[kind] = amount
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background:#2a2d38;")
+        detail.addWidget(divider)
+        item_heading = QLabel("当前产物")
+        item_heading.setStyleSheet("font-size:14px; font-weight:650;")
+        detail.addWidget(item_heading)
+        self.item_name = QLabel("在列表选择一项")
+        self.item_name.setStyleSheet("font-weight:600;")
+        self.item_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        detail.addWidget(self.item_name)
+        self.item_state = QLabel("—")
+        detail.addWidget(self.item_state)
+        self.item_detail = QPlainTextEdit()
+        self.item_detail.setReadOnly(True)
+        self.item_detail.setPlaceholderText("在列表选择一项")
+        self.item_detail.setFixedHeight(54)
+        self.item_detail.setStyleSheet("background:#111216; border:1px solid #2a2d38; border-radius:5px;")
+        detail.addWidget(self.item_detail)
+        detail.addStretch(1)
+        splitter.addWidget(side)
+        splitter.setCollapsible(0, False)
+        splitter.setCollapsible(1, False)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([898, 288])
+        layout.addWidget(splitter, 1)
+
+        footer = QFrame()
+        footer.setObjectName("resourceFooter")
+        footer.setStyleSheet("""
+            QFrame#resourceFooter { background:#181a21; border:1px solid #2a2d38; border-radius:8px; }
+            QFrame#resourceFooter QLabel { background:transparent; }
+            QPushButton[cleanup="true"]:enabled { background:#2e2229; color:#edbec4; border-color:#61454d; }
+        """)
+        actions = QHBoxLayout(footer)
+        actions.setContentsMargins(14, 9, 14, 9)
         self.open_location = QPushButton("打开所在目录")
         self.delete_selection = QPushButton("删除已勾选")
         self.cleanup = QPushButton("清理当前范围…")
+        for button in (self.delete_selection, self.cleanup):
+            button.setProperty("cleanup", True)
         self.open_location.clicked.connect(self._open_location)
         self.delete_selection.clicked.connect(lambda: self._confirm(self._checked_rows()))
         self.cleanup.clicked.connect(lambda: self._confirm(self.visible_rows))
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
-        actions.addWidget(self.status, 1)
+        self.checked_status = QLabel("已勾选 0 项")
+        self.checked_status.setStyleSheet("font-weight:650;")
+        status_box = QVBoxLayout()
+        status_box.setSpacing(2)
+        status_box.addWidget(self.checked_status)
+        status_box.addWidget(self.status)
+        note = QLabel("清理前确认将删除的文件和预计释放的空间。")
+        note.setObjectName("subtle")
+        note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        status_box.addWidget(note)
+        actions.addLayout(status_box, 1)
         for button in (self.open_location, self.delete_selection, self.cleanup):
             actions.addWidget(button)
-        layout.addLayout(actions)
+        layout.addWidget(footer)
         self._buttons()
 
     def showEvent(self, event):
@@ -128,7 +306,19 @@ class ResourcePanel(QWidget):
             return
         self._set_busy(True)
         self.status.setText("正在核对资源…")
-        self.window.run_job(lambda stop: list_resources(self.window.workspace), self._loaded, self._failed)
+        self.window.run_job(lambda stop: self._load_data(), self._loaded, self._failed)
+
+    def _load_data(self):
+        result = list_resources(self.window.workspace)
+        batch_choices = list_batch_choices(self.window.workspace)
+        result["batch_labels"] = {str(path): name for path, _, name, _ in batch_choices}
+        result["run_labels"] = {}
+        for path, _, _, _ in batch_choices:
+            runs = list_workbench_runs(path)
+            for index, run in enumerate(reversed(runs), start=1):
+                label = "重跑补齐" if run.get("retry_of") or (run.get("scheduler") or {}).get("source_run_id") else ""
+                result["run_labels"][(str(path), run["run_id"])] = f"运行 {index:02d} · {label or '独立运行'}"
+        return result
 
     def _set_busy(self, active):
         self.busy = active
@@ -141,12 +331,14 @@ class ResourcePanel(QWidget):
 
     def _loaded(self, data, result=None):
         self.rows = {row["id"]: row for row in data["items"]}
+        self.batch_labels = data.get("batch_labels", {})
+        self.run_labels = data.get("run_labels", {})
         previous = self.batch_filter.currentData()
         self.batch_filter.blockSignals(True)
         self.batch_filter.clear()
         self.batch_filter.addItem("全部批次", None)
         for batch in sorted({row["batch"] for row in self.rows.values()}):
-            self.batch_filter.addItem(Path(batch).name, batch)
+            self.batch_filter.addItem(self.batch_labels.get(batch, Path(batch).name), batch)
         self.batch_filter.setCurrentIndex(max(0, self.batch_filter.findData(previous)))
         self.batch_filter.blockSignals(False)
         self._set_busy(False)
@@ -178,14 +370,39 @@ class ResourcePanel(QWidget):
             suffix = (row.get("target"), row.get("export_id")) if row.get("external") else ()
             groups[(batch, row["source"]["run_id"], row["kind"], suffix)].append(row)
         batches, runs = {}, {}
+        folder_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon, None, self)
+        file_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon, None, self)
+
+        def path_hint(item, raw, directory, run=None):
+            if raw:
+                item.setText(3, _path_cells(raw, Path(directory), run))
+                item.setData(3, _USER, raw)
+                item.setToolTip(3, raw)
+
         for (batch, run, kind, suffix), rows in groups.items():
             if batch not in batches:
                 summary = _summary([row for row in self.visible_rows if row["batch"] == batch])
-                batches[batch] = QTreeWidgetItem(self.tree, [Path(batch).name, *summary, batch])
+                batches[batch] = QTreeWidgetItem(self.tree, [self.batch_labels.get(batch, Path(batch).name), *summary])
+                path_hint(batches[batch], batch, batch)
+                batches[batch].setIcon(0, folder_icon)
+                font = QFont(self.tree.font())
+                font.setWeight(QFont.Weight.DemiBold)
+                batches[batch].setFont(0, font)
+                for column in range(self.tree.columnCount()):
+                    batches[batch].setBackground(column, QColor("#1b1d28"))
             if (batch, run) not in runs:
                 run_rows = [row for row in self.visible_rows if row["batch"] == batch and row["source"]["run_id"] == run]
-                runs[batch, run] = QTreeWidgetItem(batches[batch], [f"运行 {run[:8]}", *_summary(run_rows)])
+                title = self.run_labels.get((batch, run), f"运行 {run[:8]}")
+                runs[batch, run] = QTreeWidgetItem(batches[batch], [title, *_summary(run_rows)])
+                if (batch, run) in self.run_labels:
+                    path_hint(runs[batch, run], str(Path(batch) / "runs" / run), batch)
+                runs[batch, run].setIcon(0, folder_icon)
             group = QTreeWidgetItem(runs[batch, run], [KINDS[kind], *_summary(rows), suffix[0] if suffix else ""])
+            group.setIcon(0, folder_icon)
+            samples = [Path(row["path"]) for row in rows if row.get("path")]
+            default = str(Path(batch) / "runs" / run / kind)
+            if suffix or any(path.is_relative_to(Path(default)) for path in samples):
+                path_hint(group, suffix[0] if suffix else default, batch, run)
             group.setData(0, _USER + 1, [row["id"] for row in rows])
             if any(row["status"] == "present" for row in rows):
                 group.setFlags(group.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
@@ -194,8 +411,11 @@ class ResourcePanel(QWidget):
                 path = row.get("path") or ""
                 item = QTreeWidgetItem(group, [
                     Path(path).name if path else "无法定位", STATUSES.get(row["status"], "未知"),
-                    _size(row["current_size"]), path,
+                    _size(row["current_size"]) if row["status"] == "present" else "—",
                 ])
+                path_hint(item, path, batch, run)
+                item.setIcon(0, file_icon)
+                item.setForeground(1, QColor("#83cfab" if row["status"] == "present" else "#edc479"))
                 item.setData(0, _USER, row["id"])
                 if row["status"] == "present":
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -206,6 +426,15 @@ class ResourcePanel(QWidget):
         count, size = _summary(self.visible_rows)
         self.status.setText(f"{count} · {size}")
         self.status.setToolTip("")
+        by_kind = defaultdict(int)
+        for row in self.visible_rows:
+            by_kind[row["kind"]] += row["current_size"]
+        self.space_total.setText(size)
+        count = sum(row["status"] == "present" for row in self.visible_rows)
+        self.scope_count.setText(f"当前范围：{count} 个可用文件")
+        self.space_meter.set_values(by_kind)
+        for kind, amount in self.space_kinds.items():
+            amount.setText(_size(by_kind[kind]))
         self._buttons()
 
     def _items(self, root):
@@ -221,15 +450,30 @@ class ResourcePanel(QWidget):
 
     def _buttons(self, *_):
         self.cleanup.setEnabled(not self.busy and any(row["status"] == "present" for row in self.visible_rows))
-        self.delete_selection.setEnabled(not self.busy and bool(self._checked_rows()))
+        checked = self._checked_rows()
+        selection_size = _size(sum(row["current_size"] for row in checked))
+        self.checked_status.setText(f"已勾选 {len(checked)} 项" + (f" · {selection_size}" if checked else ""))
+        self.delete_selection.setEnabled(not self.busy and bool(checked))
+        self.delete_selection.setToolTip(f"已勾选 {len(checked)} 项 · {selection_size}"
+                                         if checked else "请勾选可用文件")
         item = self.tree.currentItem()
-        self.open_location.setEnabled(bool(item and item.text(3)))
+        self.open_location.setEnabled(bool(item and item.data(3, _USER)))
+        if item:
+            self.item_name.setText(item.text(0))
+            self.item_name.setToolTip(item.text(0))
+            self.item_state.setText(f"{item.text(1)}  ·  {item.text(2)}")
+            self.item_detail.setPlainText(item.data(3, _USER) or "")
+        else:
+            self.item_name.setText("在列表选择一项")
+            self.item_name.setToolTip("")
+            self.item_state.setText("—")
+            self.item_detail.clear()
 
     def _open_location(self):
         item = self.tree.currentItem()
-        if item is None or not item.text(3):
+        if item is None or not item.data(3, _USER):
             return
-        path = Path(item.text(3))
+        path = Path(item.data(3, _USER))
         if item.data(0, _USER) in self.rows:
             path = path.parent
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
@@ -269,7 +513,7 @@ class ResourcePanel(QWidget):
 
         def worker(stop):
             result = cleanup_resources(self.window.workspace, selected)
-            return list_resources(self.window.workspace), result
+            return self._load_data(), result
 
         self.window.run_job(worker, self._deleted, self._failed)
 

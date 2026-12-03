@@ -54,7 +54,10 @@ def _origins(workspace):
 
 def _protected(path, batches):
     for candidate in batches.values():
-        root = Path(os.path.abspath(candidate["source_dir"]))
+        source_dir = candidate["source_dir"]
+        if source_dir is None:
+            continue
+        root = Path(os.path.abspath(source_dir))
         if path.is_relative_to(root):
             raise _Protected("产物路径位于原图库内")
 

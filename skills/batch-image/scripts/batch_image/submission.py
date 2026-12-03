@@ -10,8 +10,9 @@ from .capabilities import PARAMETER_FIELDS, check_parameters, load_probe, save_p
 from .manifest import MAX_CONCURRENCY, canonical, read_json, sha, valid_int
 from .parameter_adapter import adapt_parameters
 from .provider import validate_endpoint
-from .workbench import (_checked, _run_path, _selected, _verify, batch_operation,
-                        create_run_snapshot, load_candidate_snapshot, load_run_snapshot, record_artifact)
+from .workbench import (GROUP_LABELS, _checked, _run_path, _selected, _verify, batch_operation,
+                        create_run_snapshot, load_candidate_snapshot, load_run_snapshot, previously_submitted_ids,
+                        record_artifact, record_first_batch_send)
 
 
 _BACKGROUNDS = {"default", "opaque", "transparent"}
@@ -53,9 +54,15 @@ def _task(candidate, item, model, background, run_params=None, *, inherit_fields
             params[key] = value
     if background in {"opaque", "transparent"}:
         params["background"] = background
+    kind = item.get("group_kind", "edit")
+    if kind != "edit":
+        params.pop("num_images", None)
+        params["n"] = 1
     if wire_params is not None:
         params = dict(wire_params)
     params.update(model=model, prompt=item["prompt"])
+    if kind == "text":
+        return {"id": item["id"], "operation": "generate", "params": params, "files": []}
     return {"id": item["id"], "operation": "edit", "params": params,
             "files": [{"field": "image[]", "path": str(Path(candidate["source_dir"]) / item["path"]),
                        "sha256": item["sha256"]}]}
@@ -84,12 +91,18 @@ def _request_configuration(candidate, item, catalog, model, background, run_para
         chosen.pop("size", None)
     chosen.update(selection)
     chosen["background"] = background
+    fixed_count = item.get("group_kind", "edit") != "edit"
+    if fixed_count:
+        chosen["n"] = 1
     gateway = {**catalog.models.get(model, {}), "endpoint": endpoint}
     if route_alias is not None:
         gateway["route_alias"] = route_alias
     adapted = adapt_parameters(model, chosen, gateway, operation=task["operation"])
     task["params"] = {**{key: val for key, val in before.items() if key not in _RUN_PARAMETER_FIELDS},
                       **adapted["params"], "model": model, "prompt": item["prompt"]}
+    if fixed_count and not {"n", "num_images"}.intersection(task["params"]):
+        count_cap = next((row["wire_field"] for row in adapted["checks"] if row["field"] == "n"), "n")
+        task["params"][count_cap] = 1
     rows = [row for row in adapted["checks"] if row["state"] != "omitted"]
     explicit.update(row["wire_field"] for row in rows if row["field"] != "response_format")
     return task, rows, explicit
@@ -123,10 +136,11 @@ def _assemble(candidate, ids, catalog, model, background, run_params, selection,
         task, adapter_rows, explicit = _request_configuration(
             candidate, item, catalog, model, background, run_params, selection, inherit_fields,
             endpoint, route_alias, frozen_wire=None if frozen_wire_by_id is None else frozen_wire_by_id[item["id"]])
-        checks.extend({"id": item["id"], **row} for row in adapter_rows)
+        info = {"group_id": item.get("group_id", "edit"), "group_kind": item.get("group_kind", "edit")}
+        checks.extend({"id": item["id"], **info, **row} for row in adapter_rows)
         # 独立保留网关操作、组合与透明格式检查；已转换的字段由适配器报告。
         mapped_wires = {row["wire_field"] for row in adapter_rows}
-        checks.extend(row for row in _capability_rows(catalog, [task])
+        checks.extend({**row, **info} for row in _capability_rows(catalog, [task])
                       if row["field"] not in mapped_wires or row.get("reason") == "model_missing")
         explicit_by_id[item["id"]] = explicit
         tasks.append(task)
@@ -154,6 +168,15 @@ def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit
     limit = min(user_limit, catalog.max_concurrency or MAX_CONCURRENCY)
     wire_by_id = {task["id"]: _wire_values(task) for task in tasks}
     grouped_wire = {canonical(values): values for values in wire_by_id.values()}
+    groups = {}
+    for item, count in zip(_selected(candidate, ids), counts):
+        kind = item.get("group_kind", "edit")
+        group_id = item.get("group_id", "edit")
+        group = groups.setdefault(group_id, {"id": group_id, "kind": kind,
+                                  "name": item.get("group_name", GROUP_LABELS[kind]),
+                                  "request_count": 0, "expected_images": 0})
+        group["request_count"] += 1
+        group["expected_images"] += count
     effective = {}
     for task, count in zip(tasks, counts):
         values = {"n": count, **{key: value for key, value in task["params"].items() if key in PARAMETER_FIELDS}}
@@ -181,6 +204,7 @@ def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit
             "wire_parameters": list(grouped_wire.values()), "wire_by_id": wire_by_id,
             "user_limit": user_limit, "gateway_limit": catalog.max_concurrency, "max_concurrency": limit,
             "initial_concurrency": min(2, limit), "task_count": len(tasks), "expected_images": sum(counts),
+            "groups": list(groups.values()),
             "checks": rows, "conflicts": [row for row in rows if row["state"] == "conflict"],
             "unknown": [row for row in rows if row["state"] == "unknown"],
             "probed_ids": list(probed), "probe_required_ids": needs_pilot, "require_pilot": require_pilot,
@@ -263,7 +287,7 @@ class WorkbenchRun(runner.Batch):
                         owned_dirs=owned_dirs)
 
 
-def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, source_run_id=None):
+def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, source_run_id=None, auto_retry=False):
     batch_dir = _checked(Path(batch_dir))
     if preview["endpoint"] != gateway.endpoint or preview["batch_dir"] != str(batch_dir):
         raise ValueError("批次或网关与已确认的设置不同")
@@ -279,13 +303,19 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, 
             return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
         scheduler = {"user_limit": preview["user_limit"], "gateway_limit": preview["gateway_limit"],
                      "endpoint": preview["endpoint"],
+                     "formal": True,
                      "route_alias": preview.get("route_alias"), "route_config_identity": preview.get("route_config_identity")}
         frozen_wire = None
         if source_run_id is not None:
             from .uncertain_review import validate_retry_launch
 
-            frozen_wire = validate_retry_launch(batch_dir, source_run_id, preview)
+            if auto_retry:
+                frozen_wire = validate_retry_launch(batch_dir, source_run_id, preview, auto_retry=True)
+            else:
+                frozen_wire = validate_retry_launch(batch_dir, source_run_id, preview)
             scheduler["source_run_id"] = source_run_id
+        elif previously_submitted_ids(batch_dir).intersection(preview["selected_ids"]):
+            raise ValueError("所选任务已经提交，请继续原运行或在待核查列表重跑")
         catalog = gateway.discover()
         refreshed = preview_run(batch_dir, preview["selected_ids"], gateway.endpoint, catalog,
                                 preview["model"], preview["background"], preview["user_limit"],
@@ -297,14 +327,19 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, 
         if stop_event is not None and stop_event.is_set():
             return {"counts": {}, "scheduler": {"state": "paused"}, "run_id": None}
         run = create_run_snapshot(batch_dir, preview["selected_ids"], preview["model"], preview["background"],
-                                  scheduler, run_params=refreshed["run_params"], wire_by_id=refreshed["wire_by_id"])
+                                  scheduler, run_params=refreshed["run_params"], wire_by_id=refreshed["wire_by_id"],
+                                  retry_of=source_run_id)
         batch = WorkbenchRun(batch_dir, run["run_id"])
         plan = {"batch_dir": str(batch.folder), "endpoint": gateway.endpoint, "concurrency": preview["user_limit"],
                 "requests": [_task(candidate, item, run["model"], run["background"],
                                    wire_params=refreshed["wire_by_id"][item["id"]])
                              for item in _selected(candidate, run["selected_ids"])]}
         batch.init(plan)
-        return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event)
+        try:
+            return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event)
+        finally:
+            if source_run_id is None:
+                record_first_batch_send(batch_dir)
 
 
 def _schedule(batch, plan, gateway, gateway_cap, stop_event, on_event, *, resume_concurrency=None):
@@ -329,6 +364,10 @@ def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, re
         # 网关降限时收紧；未声明或升限时沿用已确认的上限。
         cap = run["scheduler"]["gateway_limit"]
         if pending and not (stop_event and stop_event.is_set()):
+            conflicting = previously_submitted_ids(batch_dir, resume_run_id=run_id).intersection(
+                task["id"] for task in pending)
+            if conflicting:
+                raise ValueError("其他运行已经派发这些任务，不能继续此运行：" + "、".join(sorted(conflicting)))
             catalog = gateway.discover()
             for name in ("route_alias", "route_config_identity"):
                 original = run["scheduler"].get(name)
@@ -337,7 +376,11 @@ def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, re
             if any(row["state"] == "conflict" for row in _capability_rows(catalog, pending)):
                 raise ValueError("原运行模型已下线或原参数与当前网关能力冲突")
             cap = min(cap or MAX_CONCURRENCY, catalog.max_concurrency or MAX_CONCURRENCY)
-        return _schedule(batch, plan, gateway, cap, stop_event, on_event, resume_concurrency=resume_concurrency)
+        try:
+            return _schedule(batch, plan, gateway, cap, stop_event, on_event, resume_concurrency=resume_concurrency)
+        finally:
+            if not (run.get("retry_of") or run["scheduler"].get("source_run_id")):
+                record_first_batch_send(batch_dir)
 
 
 def run_status(batch_dir, run_id):

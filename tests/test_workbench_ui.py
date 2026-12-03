@@ -48,6 +48,36 @@ class WorkbenchWindowTest(unittest.TestCase):
             self.assertEqual(smoke_test(report), 0)
             self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['pages'], ['prepare', 'submit', 'restore', 'resources'])
 
+    def test_fast_navigation_shows_target_and_skips_stale_enter_callback(self):
+        from PySide6.QtTest import QTest
+        from workbench_ui import WorkbenchWindow
+
+        invoked = []
+
+        def factory(name):
+            def build(window, page):
+                page.on_enter = lambda: invoked.append(("enter", name, page.isVisible()))
+                page.on_leave = lambda: invoked.append(("leave", name, page.isVisible()))
+            return build
+
+        with tempfile.TemporaryDirectory() as directory:
+            window = WorkbenchWindow(Path(directory),
+                                     page_factories={name: factory(name) for name in ("submit", "restore")})
+            try:
+                window.show()
+                QTest.qWait(1)
+                window.navigation_buttons["submit"].click()
+                self.assertFalse(window.pages["prepare"].isVisible())
+                self.assertTrue(window.pages["submit"].isVisible())
+                self.assertEqual(invoked, [])
+                window.navigation_buttons["restore"].click()
+                self.assertFalse(window.pages["submit"].isVisible())
+                self.assertTrue(window.pages["restore"].isVisible())
+                QTest.qWait(1)
+                self.assertEqual(invoked, [("leave", "submit", False), ("enter", "restore", True)])
+            finally:
+                window.close()
+
     def test_cross_batch_export_keeps_existing_results_and_avoids_same_name(self):
         from PIL import Image
         from batch_image.runner import Batch

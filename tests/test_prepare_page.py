@@ -37,6 +37,24 @@ class PrepareFixture(unittest.TestCase):
 
 
 class PrepareCatalogTest(PrepareFixture):
+    def test_gallery_scan_counts_each_candidate_and_can_stop(self):
+        from threading import Event
+
+        (self.source / "说明.txt").touch()
+        progress = []
+        scanned = discover_source_images(self.source, on_progress=lambda count, total: progress.append((count, total)))
+        self.assertEqual([row.filename for row in scanned],
+                         ["7-01.png", "7-02.png", "10-1.png", "花瓶.png"])
+        self.assertEqual(progress, [(count, 4) for count in range(5)])
+        stop = Event()
+
+        def report(count, total):
+            if count == 1:
+                stop.set()
+
+        with self.assertRaisesRegex(ValueError, "停止"):
+            discover_source_images(self.source, on_progress=report, stop_event=stop)
+
     def test_flat_mixed_library_filter_and_thumbnail(self):
         nested = self.source / "nested"
         nested.mkdir()
@@ -92,6 +110,141 @@ class PreparePageTest(PrepareFixture):
         window.close()
         self.assertTrue(window.pool.waitForDone(5000))
         self.app.processEvents()
+
+    def test_generated_group_freezes_without_library_and_overrides_one_task(self):
+        from PySide6.QtTest import QSignalSpy
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        panel._add_group("text")
+        panel.group_count.setValue(80)
+        panel.prompt.setPlainText("共用提示")
+        panel.generated_list.setCurrentRow(7)
+        panel.generated_override.setPlainText("单项提示")
+        spy = QSignalSpy(panel.batch_frozen)
+        panel.freeze.click()
+        self.wait_until(lambda: spy.count() == 1)
+        rows = load_candidate_snapshot(spy.at(0)[0])["selected"]
+        self.assertEqual(len(rows), 80)
+        self.assertEqual([row["prompt"] for row in rows].count("单项提示"), 1)
+        self.assertTrue(all(row["group_kind"] == "text" and row["params"]["n"] == 1 for row in rows))
+
+    def test_group_cards_and_presets_keep_freeze_visible_at_small_width(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        window.resize(1440, 758)
+        window.show()
+        panel._set_library(self.source, discover_source_images(self.source))
+        panel._check_filtered()
+        panel._add_group("shared")
+        panel.reference.setCurrentIndex(1)
+        panel.group_count.setValue(80)
+        panel._add_group("text")
+        panel.group_count.setValue(80)
+        panel.prompt.setPlainText("批量提示词")
+        panel.group_list.setCurrentRow(0)
+        self.wait_until(lambda: panel.prompt.isVisible())
+        self.assertEqual(len(panel.cards), 3)
+        self.assertTrue(panel.cards[0]["body"].isVisible())
+        self.assertFalse(panel.cards[1]["body"].isVisible())
+        head = panel.cards[1]["head"]
+        QTest.mouseClick(head, Qt.MouseButton.LeftButton, pos=QPoint(head.width() // 2, head.height() // 2))
+        self.assertTrue(panel.cards[1]["body"].isVisible())
+        QTest.keyClick(head, Qt.Key.Key_Space)
+        self.assertFalse(panel.cards[1]["body"].isVisible())
+        self.assertFalse(hasattr(panel, "style_prompt"))
+        self.assertIn("164", panel.request_stat.text())
+        self.assertIn("164", panel.image_stat.text())
+        sizes = panel.splitter.sizes()
+        handle = panel.splitter.handle(1)
+        point = handle.rect().center()
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=point)
+        QTest.mouseMove(handle, point - QPoint(38, 0), 20)
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=point)
+        self.assertGreater(panel.splitter.sizes()[1], sizes[1])
+        edit = next(button for button in panel.cards[1]["head"].findChildren(QPushButton) if button.text() == "编辑组")
+        edit.click()
+        self.wait_until(panel.group_editor.isVisible)
+        self.assertEqual(panel.group_count.value(), 80)
+        self.assertIsNotNone(panel.reference.currentData())
+        panel.group_editor.accept()
+        window.resize(840, 600)
+        self.wait_until(lambda: panel.presets_drawer.isVisible())
+        self.assertFalse(panel.prompt.isVisible())
+        self.assertTrue(panel.freeze.isVisible())
+        self.assertTrue(panel.freeze.isEnabled())
+        panel.presets_drawer.click()
+        self.wait_until(panel.prompt.isVisible)
+        panel.preset_dialog.accept()
+
+    def test_gallery_shows_processed_and_total_before_it_is_ready(self):
+        from threading import Event
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        window.show()
+        release = Event()
+
+        def discover(source, *, on_progress, stop_event):
+            on_progress(87, 5648)
+            if not release.wait(5):
+                raise ValueError("未收到测试结束信号")
+            return discover_source_images(source)
+
+        with patch("workbench_prepare.QFileDialog.getExistingDirectory", return_value=str(self.source)), \
+                patch("workbench_prepare.discover_source_images", side_effect=discover):
+            try:
+                panel.open_library.click()
+                self.wait_until(lambda: "87 / 5648" in panel.status.text())
+                self.assertFalse(panel.open_library.isEnabled())
+                self.assertTrue(panel.scan_progress.isVisible())
+                self.assertEqual((panel.scan_progress.value(), panel.scan_progress.maximum()), (87, 5648))
+                self.assertTrue(panel.freeze.isVisible())
+            finally:
+                release.set()
+            self.wait_until(panel.open_library.isEnabled)
+            self.assertFalse(panel.scan_progress.isVisible())
+            self.assertEqual(panel.status.text(), "找到 4 张图片")
+
+    def test_freezing_ignores_existing_style_preset_and_preserves_its_file(self):
+        from PySide6.QtTest import QSignalSpy
+        from batch_image.manifest import sha
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        folder = self.workspace / "style-presets"
+        folder.mkdir(parents=True)
+        path = folder / (sha("柔光".encode("utf-8")) + ".json")
+        path.write_text('{"name":"柔光","prompt":"旧风格不应附加"}', encoding="utf-8")
+        original = path.read_bytes(), path.stat().st_mtime_ns
+        save_preset(self.workspace, {"name": "现用模板", "prompt": "批量提示词", "image_prompt": "逐图提示词"})
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        window.show()
+        self.wait_until(lambda: panel.presets.findText("现用模板") >= 0)
+        panel.presets.setCurrentIndex(panel.presets.findText("现用模板"))
+        panel._set_library(self.source, discover_source_images(self.source))
+        panel.images.item(0).setCheckState(Qt.CheckState.Checked)
+        spy = QSignalSpy(panel.batch_frozen)
+        panel.freeze.click()
+        self.wait_until(lambda: spy.count() == 1)
+        candidate = load_candidate_snapshot(spy.at(0)[0])
+        self.assertEqual(candidate["selected"][0]["prompt"], "批量提示词\n\n逐图提示词")
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original)
 
     def test_folder_filter_checked_rows_and_edit_prompt_freeze_offline(self):
         from PySide6.QtTest import QSignalSpy
@@ -153,6 +306,37 @@ class PreparePageTest(PrepareFixture):
                          {"原预设": "更新提示词", "副本": "副本提示词"})
         self.assertEqual(next(row["params"] for row in list_presets(self.workspace) if row["name"] == "原预设"),
                          {"quality": "custom", "n": 3})
+
+    def test_saving_dirty_preset_completes_the_requested_switch_and_new_preset(self):
+        from PySide6.QtWidgets import QMessageBox
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        for name, prompt in (("预设 A", "提示词 A"), ("预设 B", "提示词 B")):
+            save_preset(self.workspace, {"name": name, "prompt": prompt})
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        window.show()
+        panel = window.pages["prepare"].prepare
+        self.wait_until(lambda: panel.presets.findText("预设 B") >= 0)
+
+        panel.presets.setCurrentIndex(panel.presets.findText("预设 A"))
+        panel.prompt.setPlainText("已修改 A")
+        with patch("workbench_prepare.QMessageBox.warning", return_value=QMessageBox.StandardButton.Save):
+            panel.presets.setCurrentIndex(panel.presets.findText("预设 B"))
+            self.wait_until(lambda: panel.prompt.toPlainText() == "提示词 B")
+            self.assertEqual(panel.presets.currentText(), "预设 B")
+            panel.prompt.setPlainText("已修改 B")
+            panel.image_prompt.setPlainText("逐图模板")
+            panel.new_preset.click()
+            self.wait_until(lambda: not panel.preset_name.text())
+
+        self.assertIsNone(panel.presets.currentData())
+        self.assertEqual(panel.prompt.toPlainText(), "")
+        self.assertEqual(panel.image_prompt.toPlainText(), "")
+        self.assertTrue(panel.preset_name.hasFocus())
+        saved = {row["name"]: row["prompt"] for row in list_presets(self.workspace)}
+        self.assertEqual((saved["预设 A"], saved["预设 B"]), ("已修改 A", "已修改 B"))
 
     def test_warm_home_freezes_generated_defaults_and_manual_per_image_override(self):
         from PySide6.QtTest import QSignalSpy

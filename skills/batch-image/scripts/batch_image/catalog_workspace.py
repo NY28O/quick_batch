@@ -23,26 +23,38 @@ class SourceImage:
     task_id: str
 
 
-def discover_source_images(source_dir: Path) -> list[SourceImage]:
-    choices = []
+def discover_source_images(source_dir: Path, *, on_progress=None, stop_event=None) -> list[SourceImage]:
+    """扫描顶层图片候选；进度包括后来跳过的同后缀文件。"""
+    def check_stop():
+        if stop_event is not None and stop_event.is_set():
+            raise ValueError("已停止读取原图库")
+
+    candidates, choices = [], []
     with os.scandir(_checked(source_dir)) as entries:
         for entry in entries:
-            path = Path(entry.name)
-            if path.suffix.lower() not in IMAGE_SUFFIXES:
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(info.st_mode) or (
-                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            ):
-                continue
-            match = GROUP.match(path.stem)
+            check_stop()
+            if Path(entry.name).suffix.lower() in IMAGE_SUFFIXES:
+                candidates.append(entry)
+    total = len(candidates)
+    if on_progress is not None:
+        on_progress(0, total)
+    for processed, entry in enumerate(candidates, 1):
+        check_stop()
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if (info is not None and stat.S_ISREG(info.st_mode)
+                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            match = GROUP.match(Path(entry.name).stem)
             choices.append((entry.name, int(match.group(1)) if match else None))
+        if on_progress is not None:
+            on_progress(processed, total)
+    check_stop()
     choices.sort(key=lambda row: (row[1] is None, row[1], row[0].casefold(), row[0]))
     used, result = set(), []
     for filename, group in choices:
+        check_stop()
         stem = Path(filename).stem
         task_id = stem
         prefix = "image-" + sha(filename.encode("utf-8", "surrogatepass"))[:24]

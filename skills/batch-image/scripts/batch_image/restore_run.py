@@ -1,15 +1,18 @@
 """按请求记录配对并恢复一次桌面工作台运行中的图片。"""
 
 from collections import defaultdict
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import stat
 
+from PIL import Image
+
 from .compare import comparison_png
 from .manifest import RESERVED, TASK_ID, canonical, read_json, sha
 from .restore import RestoreDiagnostics, detect_image, restore_image
-from .runner import write_json
+from .runner import expected_image_count, write_json
 from .workbench import (_artifact_identity, _checked, _records, _relative, _run_path, _source, batch_operation,
                         list_workbench_runs, load_candidate_snapshot, load_run_snapshot, record_artifact)
 
@@ -17,9 +20,11 @@ from .workbench import (_artifact_identity, _checked, _records, _relative, _run_
 _DETECTION_VERSION = 1  # 检测规则或恢复算法变化时递增，旧结果将在下次检测时重算。
 
 
-def _jobs(batch: Path, run_id: str):
-    candidate = load_candidate_snapshot(batch)
-    run = load_run_snapshot(batch, run_id)
+def _jobs(batch: Path, run_id: str, *, candidate=None, run=None):
+    if candidate is None:
+        candidate = load_candidate_snapshot(batch)
+    if run is None:
+        run = load_run_snapshot(batch, run_id)
     if run.get("candidate_sha256") != sha(canonical(candidate)):
         raise ValueError("候选快照与运行记录不一致")
     tasks = {row["id"]: row for row in candidate["selected"]}
@@ -29,7 +34,8 @@ def _jobs(batch: Path, run_id: str):
         or key not in tasks for key in selected
     ):
         raise ValueError("无法配对本次运行的候选原图")
-    return Path(candidate["source_dir"]), [tasks[key] for key in selected]
+    source_dir = candidate.get("source_dir")
+    return Path(source_dir) if source_dir else None, [tasks[key] for key in selected]
 
 
 def _read_optional_json(path, default):
@@ -89,9 +95,9 @@ def _with_detection(row, report, *, raw_records=None):
     stored = report.get((row["run_id"], row["id"]))
     if row["status"] == "missing":
         status, diagnostics = "missing", row["diagnostics"]
-    elif not stored or stored.get("status") not in ("passed", "anomaly"):
+    elif not stored or stored.get("status") not in ("passed", "anomaly", "no_alignment"):
         status, diagnostics = "pending", None
-    elif (stored["status"] == "passed" and raw_records is not None
+    elif (stored["status"] in ("passed", "no_alignment") and raw_records is not None
           and _file_identity(Path(row["raw_path"])) != stored.get(
               "raw_identity", raw_records[row["id"]]["identity"])):
         status, diagnostics = "pending", None
@@ -122,6 +128,13 @@ def _failure(row, message, status="anomaly"):
             "diagnostics": RestoreDiagnostics(issues=(message,)).as_dict()}
 
 
+def _task_details(task):
+    path = task.get("path")
+    return {"source_name": task.get("name") or (Path(path).name if path else task["id"]),
+            "group_kind": task.get("group_kind", "edit"), "group_name": task.get("group_name"),
+            "needs_alignment": bool(path) and task.get("group_kind") != "text"}
+
+
 def _rows(batch, run_id, jobs, records, report):
     run = _run_path(batch, run_id)
     by_task = defaultdict(list)
@@ -137,8 +150,7 @@ def _rows(batch, run_id, jobs, records, report):
     rows = []
     for task in jobs:
         key = task["id"]
-        label = Path(task["path"]).name
-        base = {"run_id": run_id, "task_id": key, "source_name": label, "restored_path": None,
+        base = {"run_id": run_id, "task_id": key, **_task_details(task), "restored_path": None,
                 "diagnostics": None}
         if not by_task[key]:
             rows.append(_failure({**base, "id": f"missing:{key}", "selected": False, "raw_path": None},
@@ -175,6 +187,123 @@ def list_run_images(batch_dir: Path, run_id: str) -> list[dict]:
     raw_records = {row["id"]: row for row in records if row["kind"] == "raw"}
     return [_with_detection(row, detected, raw_records=raw_records)
             for row in _rows(batch, run_id, jobs, records, _read_restore_report(_run_path(batch, run_id)))]
+
+
+def _retry_parent(run):
+    if "retry_of" in run:
+        return run["retry_of"]
+    scheduler = run.get("scheduler")
+    return scheduler.get("source_run_id") if isinstance(scheduler, dict) else None
+
+
+def _chain_root(run_id, snapshots):
+    current, seen = run_id, {run_id}
+    while True:
+        parent = _retry_parent(snapshots[current])
+        if not isinstance(parent, str) or parent not in snapshots:
+            return current
+        if parent in seen:
+            return run_id
+        current = parent
+        seen.add(current)
+
+
+def _task_expected(run, task):
+    if task.get("group_kind") in ("shared", "text"):
+        return 1
+    wire, params = run.get("wire_by_id"), run.get("run_params")
+    task_wire = wire.get(task["id"]) if isinstance(wire, dict) else None
+    if isinstance(task_wire, dict):
+        count = expected_image_count(task_wire)
+    else:
+        fallback = task.get("params")
+        count = expected_image_count({**(fallback if isinstance(fallback, dict) else {}),
+                                      **(params if isinstance(params, dict) else {})})
+    return count if type(count) is int and count > 0 else 1
+
+
+def list_batch_image_groups(batch_dir: Path, run_ids=None, stop_event=None, *, on_verify=None) -> dict:
+    """按重跑链和任务归组；仅用通过文件及请求核对的回图补齐缺口。"""
+    batch = _checked(batch_dir)
+    candidate = load_candidate_snapshot(batch)
+    snapshots = {run["run_id"]: run for run in list_workbench_runs(batch)}
+    selected_runs = list(snapshots) if run_ids is None else list(dict.fromkeys(run_ids))
+    records, detected = _records(batch), _detection_report(batch)
+    raw_records = {row["id"]: row for row in records if row["kind"] == "raw"}
+    restored_records = {str(batch / _relative(row["relative"])): row for row in records if row["kind"] == "restore"}
+    groups, errors = {}, []
+
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
+
+    jobs_by_run = []
+    for run_id in selected_runs:
+        if stopped():
+            break
+        try:
+            run = _run_path(batch, run_id)
+            snapshot = snapshots.get(run_id)
+            _, jobs = _jobs(batch, run_id, candidate=candidate, run=snapshot)
+            chain_id = _chain_root(run_id, snapshots) if snapshot else run_id
+            tasks = {task["id"]: task for task in jobs}
+            rows = _rows(batch, run_id, jobs, records, _read_restore_report(run))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"{run_id}：无法读取运行（{exc}）")
+            continue
+        jobs_by_run.append((run_id, run, snapshot, chain_id, tasks, rows))
+
+    total = sum(bool(row.get("raw_path") or row.get("restored_path"))
+                for _, _, _, _, _, rows in jobs_by_run for row in rows)
+    verified = 0
+    if on_verify is not None:
+        on_verify(verified, total)
+
+    for run_id, run, snapshot, chain_id, tasks, rows in jobs_by_run:
+        for row in rows:
+            if stopped():
+                break
+            task_id = row["task_id"]
+            group = groups.get((chain_id, task_id))
+            if group is None:
+                task = tasks[task_id]
+                root = snapshots.get(chain_id, {})
+                expected_from = root if task_id in root.get("selected_ids", ()) else snapshot or {}
+                group = {"chain_id": chain_id, "task_id": task_id, **_task_details(task),
+                         "expected": _task_expected(expected_from, task), "run_ids": [],
+                         "valid": [], "history": []}
+                groups[(chain_id, task_id)] = group
+            if run_id not in group["run_ids"]:
+                group["run_ids"].append(run_id)
+            checked = _with_detection(row, detected, raw_records=raw_records)
+            valid = False
+            if row["selected"]:
+                try:
+                    _decode_image(_verified_raw(run, row, raw_records[row["id"]]))
+                except (OSError, ValueError) as exc:
+                    checked = _failure({**checked, "selected": False}, str(exc), "missing")
+                    checked.update(detection_status="missing", detection_diagnostics=checked["diagnostics"],
+                                   restored_path=row["restored_path"])
+                else:
+                    group["valid"].append(checked)
+                    valid = True
+            if not valid and (path := checked["restored_path"]):
+                try:
+                    restored_file = _checked(Path(path))
+                    registered = restored_records.get(path)
+                    if registered is None or _artifact_identity(restored_file) != (
+                            registered["identity"], registered["sha256"]):
+                        raise ValueError("恢复稿与登记不符")
+                except (OSError, ValueError, KeyError):
+                    checked = {**checked, "restored_path": None}
+            if not valid:
+                group["history"].append(checked)
+            if row.get("raw_path") or row.get("restored_path"):
+                verified += 1
+                if on_verify is not None and (verified == total or verified % 4 == 0):
+                    on_verify(verified, total)
+    for group in groups.values():
+        group["gap"] = max(0, group["expected"] - len(group["valid"]))
+    return {"groups": list(groups.values()), "errors": errors}
 
 
 def _select(rows, selected_ids):
@@ -214,6 +343,15 @@ def _verified_raw(run, row, artifact):
     if sha(payload) != artifact["sha256"]:
         raise ValueError("模型回图与请求记录中的校验值不一致")
     return payload
+
+
+def _decode_image(raw):
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            image.load()
+            return image.size
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("模型回图文件无效或无法解码") from exc
 
 
 def detect_batch(batch_dir: Path, stop_event=None) -> dict:
@@ -260,7 +398,7 @@ def detect_batch(batch_dir: Path, stop_event=None) -> dict:
                 else:
                     try:
                         task, artifact = tasks[row["task_id"]], artifacts[row["id"]]
-                        source = _verified_source(root, task)
+                        source = _verified_source(root, task) if row["needs_alignment"] else None
                         raw_path = Path(row["raw_path"])
                         raw_identity = _file_identity(raw_path)
                         raw = _verified_raw(run, row, artifact)
@@ -269,9 +407,12 @@ def detect_batch(batch_dir: Path, stop_event=None) -> dict:
                         inputs = {"source_sha256": task["sha256"], "raw_sha256": artifact["sha256"]}
                         cached = previous.get(key)
                         if (cached and cached.get("inputs") == inputs
-                                and cached.get("status") in ("passed", "anomaly")):
+                                and cached.get("status") in ("passed", "anomaly", "no_alignment")):
                             outcome, diagnostics = cached["status"], cached["diagnostics"]
                             reused += 1
+                        elif source is None:
+                            outcome = "no_alignment"
+                            diagnostics = RestoreDiagnostics(passed=True, raw_size=_decode_image(raw)).as_dict()
                         else:
                             result = detect_image(source, raw)
                             outcome = "passed" if result.passed else "anomaly"
@@ -282,7 +423,7 @@ def detect_batch(batch_dir: Path, stop_event=None) -> dict:
                 report[key] = {name: row[name] for name in
                                ("run_id", "id", "task_id", "source_name", "raw_path", "restored_path")}
                 report[key].update(inputs=inputs, status=outcome, diagnostics=json.loads(canonical(diagnostics)))
-                if outcome == "passed":
+                if outcome in ("passed", "no_alignment"):
                     report[key]["raw_identity"] = raw_identity
                 done.append(_with_detection(row, report))
         if stopped():
@@ -343,7 +484,7 @@ def _tracked_file(batch, run, row, payload, kind, records, *, dark=False):
     return path
 
 
-def restore_run(batch_dir: Path, run_id: str, selected_ids=None, stop_event=None) -> list[dict]:
+def restore_run(batch_dir: Path, run_id: str, selected_ids=None, stop_event=None, *, on_progress=None) -> list[dict]:
     """默认恢复本次运行所有可用回图，逐图返回并保存技术结果。"""
     batch = _checked(batch_dir)
     run = _run_path(batch, run_id)
@@ -359,20 +500,28 @@ def restore_run(batch_dir: Path, run_id: str, selected_ids=None, stop_event=None
                 break
             if not row["selected"]:
                 done.append(row)
+                if on_progress is not None:
+                    on_progress(row)
                 continue
             try:
-                source = _verified_source(root, tasks[row["task_id"]])
                 raw = _verified_raw(run, row, artifacts[row["id"]])
-                restored = restore_image(source, raw)
-                path = (_tracked_file(batch, run, row, restored.png, "restore", records)
-                        if restored.png is not None else None)
-                result = {**row, "status": "passed" if restored.diagnostics.passed else "anomaly",
-                          "restored_path": str(path) if path else None,
-                          "diagnostics": restored.diagnostics.as_dict()}
+                if row["needs_alignment"]:
+                    source = _verified_source(root, tasks[row["task_id"]])
+                    restored = restore_image(source, raw)
+                    path = (_tracked_file(batch, run, row, restored.png, "restore", records)
+                            if restored.png is not None else None)
+                    result = {**row, "status": "passed" if restored.diagnostics.passed else "anomaly",
+                              "restored_path": str(path) if path else None,
+                              "diagnostics": restored.diagnostics.as_dict()}
+                else:
+                    result = {**row, "status": "no_alignment",
+                              "diagnostics": RestoreDiagnostics(passed=True, raw_size=_decode_image(raw)).as_dict()}
             except (OSError, ValueError) as exc:
                 result = _failure(row, str(exc))
             report[row["id"]] = result
             done.append(result)
+            if on_progress is not None:
+                on_progress(result)
         if any(row["selected"] for row in done):
             write_json(_checked(run / "restore-report.json", missing_ok=True),
                        {"run_id": run_id, "rows": list(report.values())})
@@ -410,7 +559,7 @@ def compare_run(batch_dir: Path, run_id: str, selected_ids, stop_event=None, *, 
         for row in _select(_rows(batch, run_id, jobs, records, _report(run)), selected_ids):
             if stop_event is not None and stop_event.is_set():
                 break
-            source = optional(lambda: _verified_source(root, tasks[row["task_id"]]))
+            source = optional(lambda: _verified_source(root, tasks[row["task_id"]])) if row["needs_alignment"] else None
             raw = optional(lambda: _verified_raw(run, row, artifacts[row["id"]])) if row["selected"] else None
             restored = optional(lambda: _checked(Path(row["restored_path"])).read_bytes()) if row["restored_path"] else None
             try:
