@@ -189,6 +189,7 @@ class PreparePageTest(PrepareFixture):
 
     def test_gallery_shows_processed_and_total_before_it_is_ready(self):
         from threading import Event
+        from time import monotonic, sleep
         from workbench_prepare import build_prepare
         from workbench_ui import WorkbenchWindow
 
@@ -198,9 +199,19 @@ class PreparePageTest(PrepareFixture):
         window.show()
         release = Event()
 
+        def wait_for_scan(predicate, phase):
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                self.app.processEvents()
+                if predicate():
+                    return
+                # 把执行机会留给 Qt 线程池里的 Python 扫描任务。
+                sleep(0.01)
+            self.fail(f"{phase}超时，当前状态：{panel.status.text()}")
+
         def discover(source, *, on_progress, stop_event):
             on_progress(87, 5648)
-            if not release.wait(5):
+            if not release.wait(6):
                 raise ValueError("未收到测试结束信号")
             return discover_source_images(source)
 
@@ -208,14 +219,14 @@ class PreparePageTest(PrepareFixture):
                 patch("workbench_prepare.discover_source_images", side_effect=discover):
             try:
                 panel.open_library.click()
-                self.wait_until(lambda: "87 / 5648" in panel.status.text())
+                wait_for_scan(lambda: "87 / 5648" in panel.status.text(), "等待扫描进度")
                 self.assertFalse(panel.open_library.isEnabled())
                 self.assertTrue(panel.scan_progress.isVisible())
                 self.assertEqual((panel.scan_progress.value(), panel.scan_progress.maximum()), (87, 5648))
                 self.assertTrue(panel.freeze.isVisible())
             finally:
                 release.set()
-            self.wait_until(panel.open_library.isEnabled)
+            wait_for_scan(panel.open_library.isEnabled, "等待扫描完成")
             self.assertFalse(panel.scan_progress.isVisible())
             self.assertEqual(panel.status.text(), "找到 4 张图片")
 
