@@ -566,7 +566,7 @@ class SubmitController:
         compact.setHorizontalSpacing(6)
         self.quick_parameters = {}
         for index, (field, title) in enumerate((("size", "尺寸"), ("quality", "质量"), ("output_format", "格式"),
-                                                ("n", "逐张改图出图数"), ("background", "背景"), ("limit", "并发上限"))):
+                                                ("n", "每项回图数"), ("background", "背景"), ("limit", "并发上限"))):
             row, col = divmod(index, 3)
             label = QLabel(title)
             label.setObjectName("muted")
@@ -581,9 +581,6 @@ class SubmitController:
             compact.addWidget(combo, row * 2 + 1, col)
             compact.setColumnStretch(col, 1)
         popup_layout.addWidget(compact_widget)
-        fixed_note = QLabel("共用参考图、纯文生图固定每项 1 张。")
-        fixed_note.setObjectName("muted")
-        popup_layout.addWidget(fixed_note)
         self.advanced_parameters = QPushButton("更多参数 ▾")
         self.advanced_parameters.setObjectName("submitTextButton")
         self.advanced_parameters.setCheckable(True)
@@ -594,7 +591,6 @@ class SubmitController:
         def show_advanced(visible):
             parameters.setVisible(visible)
             compact_widget.setHidden(visible)
-            fixed_note.setHidden(visible)
             self.advanced_parameters.setText("返回参数摘要" if visible else "更多参数")
             popup_layout.invalidate()
             self.parameter_popup.setMinimumHeight(popup_layout.minimumSize().height())
@@ -1060,6 +1056,8 @@ class SubmitController:
             self._values = dict.fromkeys(PARAMETER_FIELDS)
             self._legacy_fields = {key for key in PARAMETER_FIELDS
                                    if any((job.get("params") or {}).get(key) is not None for job in jobs)}
+            if "n" in self._legacy_fields:
+                self._values["n"] = _INHERIT
             self.background.blockSignals(True)
             self.background.setChecked(False)
             self.background.blockSignals(False)
@@ -1330,12 +1328,10 @@ class SubmitController:
 
     def estimated_images(self, ids):
         def count(item):
-            if item.get("group_kind", "edit") != "edit":
-                return 1
             value = self._parameter_selection.get("n") or self._values.get("n")
-            if value == _INHERIT or value is None:
+            if value == _INHERIT:
                 value = (item.get("params") or {}).get("n", 1)
-            return value if isinstance(value, int) and value > 0 else 1
+            return value if type(value) is int and value > 0 else 1
 
         return sum(count(self.task_data[task_id]) for task_id in ids)
 

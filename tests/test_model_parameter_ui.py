@@ -120,6 +120,27 @@ class ModelParameterUiTests(unittest.TestCase):
         self.page.preview(False)
         self.assertNotIn("quality=low", self.page.details.toPlainText())
 
+    def test_submit_uses_frozen_group_counts_by_default(self):
+        from batch_image.capabilities import Catalog, Gateway
+        from batch_image.workbench import create_candidate_snapshot
+
+        batch = self.window.workspace / "batches" / "text"
+        candidate = create_candidate_snapshot(None, [
+            {"id": "first", "group_kind": "text", "group_id": "first-group", "params": {"n": 2}},
+            {"id": "second", "group_kind": "text", "group_id": "second-group", "params": {"n": 3}},
+        ], {"prompt": "测试"}, batch)
+        model = "fixture"
+        self.page.catalog = Catalog({model: {"id": model, "capabilities": {
+            "operations": ["generate"], "n": [2, 3]}}})
+        self.page.gateway = Gateway("http://localhost:1/v1", "test-key")
+        self.page.model.addItem(model)
+        self.page.batch.addItem("文生图", (batch, candidate))
+        self.assertEqual(self.page.estimated_images(self.page.selected_ids()), 5)
+        self.page.preview(False)
+        details = self.page.details.toPlainText()
+        self.assertIn("first · 实际发送参数：n=2", details)
+        self.assertIn("second · 实际发送参数：n=3", details)
+
     def test_confirmation_displays_provider_specific_wire_fields(self):
         from PySide6.QtCore import QTimer
         from PySide6.QtWidgets import QFrame, QPlainTextEdit, QPushButton

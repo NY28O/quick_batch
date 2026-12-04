@@ -106,6 +106,22 @@ class WireSubmissionTests(unittest.TestCase):
         self.route = "route-b"
         self.assertTrue(self.preview(selection)["probe_required_ids"])
 
+    def test_edit_route_without_count_field_can_inherit_one_image(self):
+        self.model = "mai-image-2.7"
+        source = self.batch.parent / "source"
+        batch = self.batch.with_name("single-edit")
+        create_candidate_snapshot(source, [
+            {"id": "one", "path": "3-5.png", "group_kind": "edit", "params": {"n": 1}},
+            {"id": "two", "path": "3-6.png", "group_kind": "edit", "params": {"n": 2}},
+        ], {"prompt": "测试"}, batch)
+        catalog = self.gateway.discover()
+        for task, conflicts, wire in (("one", [], {}), ("two", ["n"], {})):
+            with self.subTest(task=task):
+                preview = preview_run(batch, [task], self.gateway.endpoint, catalog, self.model, "default", 1,
+                                      run_params={}, parameter_selection={}, inherit_fields=("n",))
+                self.assertEqual([row["field"] for row in preview["conflicts"]], conflicts)
+                self.assertEqual(preview["wire_by_id"][task], wire)
+
     def test_minimax_uses_gateway_declared_provider_fields(self):
         self.model = "minimax-h3-image"
         self.capabilities = {"operations": ["edit"], "area": ["1K", "2K", "4K"],

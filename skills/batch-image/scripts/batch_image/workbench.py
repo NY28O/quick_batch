@@ -252,7 +252,8 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
         prompt = task.get("prompt", default_prompt)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(f"候选任务没有有效提示词：{task_id}")
-        params = {**defaults, **_params(task.get("params", {}))}
+        task_params = _params(task.get("params", {}))
+        params = {**defaults, **task_params}
         kind = task.get("group_kind", "edit")
         if kind not in GROUP_LABELS:
             raise ValueError("未知任务组类型")
@@ -276,9 +277,10 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
                 sources[key] = {"path": source.relative_to(source_dir).as_posix(), "sha256": sha(data),
                                 "size": {"width": width, "height": height}}
             identity = sources[key]
-        if kind in {"shared", "text"}:
+        if kind in {"shared", "text"} or "n" in task_params:
             params.pop("num_images", None)
-            params["n"] = 1
+        if kind in {"shared", "text"}:
+            params["n"] = task_params.get("n", 1)
         row = {"id": task_id, "prompt": prompt, "params": params, **identity}
         if "group_kind" in task:
             group_id = task.get("group_id", kind)

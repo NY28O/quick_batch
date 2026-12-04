@@ -19,6 +19,27 @@ from batch_image.workbench import create_candidate_snapshot, create_run_snapshot
 
 
 class MixedBatchTest(unittest.TestCase):
+    def test_generated_group_output_count_can_be_frozen_per_task(self):
+        pixel = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(pixel, "PNG")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / "source"
+            source.mkdir()
+            (source / "reference.png").write_bytes(pixel.getvalue())
+            candidate = create_candidate_snapshot(source, [
+                {"id": "shared-task", "path": "reference.png", "group_id": "shared-group",
+                 "group_kind": "shared", "params": {"n": 4}},
+                {"id": "text-task", "group_id": "text-group", "group_kind": "text",
+                 "params": {"n": 5}},
+            ], {"prompt": "fixture", "params": {"n": 2}}, root / "batch")
+
+        self.assertEqual(
+            [(row["group_kind"], row["params"]["n"]) for row in candidate["selected"]],
+            [("shared", 4), ("text", 5)],
+        )
+
     def test_old_pending_task_must_resume_original_run(self):
         pixel = io.BytesIO()
         Image.new("RGB", (8, 8)).save(pixel, "PNG")
@@ -98,7 +119,7 @@ class MixedBatchTest(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 self.respond({"data": [{"id": "fixture", "capabilities": {
-                    "operations": ["edit", "generate"], "n": [1, 2]}}]})
+                    "operations": ["edit", "generate"], "n": [1, 2, 3, 4]}}]})
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -126,9 +147,13 @@ class MixedBatchTest(unittest.TestCase):
             batch = root / "batches" / "fixture"
             candidate = create_candidate_snapshot(images, [
                 {"id": "edit-1", "path": "input.png", "group_id": "edit-1", "group_kind": "edit"},
-                *[{"id": f"shared-{i}", "path": "shared.png", "group_id": "shared", "group_kind": "shared"} for i in range(80)],
-                *[{"id": f"text-{i}", "group_id": "text", "group_kind": "text",
-                   **({"prompt": "only this task"} if i == 7 else {})} for i in range(80)],
+                *[{"id": f"shared-{i}", "path": "shared.png", "group_id": "shared", "group_kind": "shared"}
+                  for i in range(80)],
+                *[{"id": f"text-{i}", "group_id": "text", "group_kind": "text"} for i in range(80)],
+                {"id": "shared-multi", "path": "shared.png", "group_id": "shared-multi",
+                 "group_kind": "shared", "params": {"n": 3}},
+                {"id": "text-multi", "group_id": "text-multi", "group_kind": "text",
+                 "params": {"n": 4}, "prompt": "only this task"},
             ], {"name": "家具", "prompt": "默认提示词", "params": {"n": 2}}, batch)
             self.assertIsNone(candidate["selected"][-1]["path"])
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -137,22 +162,25 @@ class MixedBatchTest(unittest.TestCase):
                 gateway = Gateway(f"http://127.0.0.1:{server.server_port}/v1", "fixture")
                 catalog = gateway.discover()
                 ids = [task["id"] for task in candidate["selected"]]
-                preview = preview_run(batch, ids, gateway.endpoint, catalog, "fixture", "default", 8)
+                preview = preview_run(batch, ids, gateway.endpoint, catalog, "fixture", "default", 8,
+                                      run_params={}, parameter_selection={}, inherit_fields=("n",))
                 self.assertEqual([(row["kind"], row["request_count"], row["expected_images"]) for row in preview["groups"]],
-                                 [("edit", 1, 2), ("shared", 80, 80), ("text", 80, 80)])
+                                 [("edit", 1, 2), ("shared", 80, 80), ("text", 80, 80),
+                                  ("shared", 1, 3), ("text", 1, 4)])
                 self.assertFalse(seen)
                 self.assertFalse((batch / "runs").exists())
                 result = execute_run(batch, preview, gateway)
-                self.assertEqual(result["counts"], {"done": 161})
+                self.assertEqual(result["counts"], {"done": 163})
                 self.assertEqual(Counter((path, n) for path, n, _ in seen),
                                  {("/v1/images/edits", 2): 1, ("/v1/images/edits", 1): 80,
-                                  ("/v1/images/generations", 1): 80})
+                                  ("/v1/images/edits", 3): 1, ("/v1/images/generations", 1): 80,
+                                  ("/v1/images/generations", 4): 1})
                 self.assertEqual(sum(b"only this task" in body for _, _, body in seen), 1)
                 from batch_image.workbench import list_batch_choices
                 self.assertRegex(list_batch_choices(root)[0][2], r"^家具 · \d{4}-\d\d-\d\d$")
                 with self.assertRaisesRegex(ValueError, "已经提交"):
                     execute_run(batch, preview, gateway)
-                self.assertEqual(len(seen), 161)
+                self.assertEqual(len(seen), 163)
             finally:
                 server.shutdown()
                 thread.join()

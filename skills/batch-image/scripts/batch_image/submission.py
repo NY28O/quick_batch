@@ -55,9 +55,8 @@ def _task(candidate, item, model, background, run_params=None, *, inherit_fields
     if background in {"opaque", "transparent"}:
         params["background"] = background
     kind = item.get("group_kind", "edit")
-    if kind != "edit":
-        params.pop("num_images", None)
-        params["n"] = 1
+    if kind != "edit" and run_params is None:
+        params.setdefault("n", 1)
     if wire_params is not None:
         params = dict(wire_params)
     params.update(model=model, prompt=item["prompt"])
@@ -91,18 +90,13 @@ def _request_configuration(candidate, item, catalog, model, background, run_para
         chosen.pop("size", None)
     chosen.update(selection)
     chosen["background"] = background
-    fixed_count = item.get("group_kind", "edit") != "edit"
-    if fixed_count:
-        chosen["n"] = 1
     gateway = {**catalog.models.get(model, {}), "endpoint": endpoint}
     if route_alias is not None:
         gateway["route_alias"] = route_alias
-    adapted = adapt_parameters(model, chosen, gateway, operation=task["operation"])
+    inherited_count = "n" in inherit_fields and "n" not in selection and "n" not in (run_params or {})
+    adapted = adapt_parameters(model, chosen, gateway, operation=task["operation"], inherit_single=inherited_count)
     task["params"] = {**{key: val for key, val in before.items() if key not in _RUN_PARAMETER_FIELDS},
                       **adapted["params"], "model": model, "prompt": item["prompt"]}
-    if fixed_count and not {"n", "num_images"}.intersection(task["params"]):
-        count_cap = next((row["wire_field"] for row in adapted["checks"] if row["field"] == "n"), "n")
-        task["params"][count_cap] = 1
     rows = [row for row in adapted["checks"] if row["state"] != "omitted"]
     explicit.update(row["wire_field"] for row in rows if row["field"] != "response_format")
     return task, rows, explicit

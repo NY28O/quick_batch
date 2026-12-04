@@ -157,7 +157,8 @@ def _known_official(model, metadata, field, value):
     return _match(metadata.get(field), value) is True
 
 
-def adapt_parameters(model_id: str, selection: dict, gateway_row: dict | None, *, operation: str = "edit") -> dict:
+def adapt_parameters(model_id: str, selection: dict, gateway_row: dict | None, *, operation: str = "edit",
+                     inherit_single: bool = False) -> dict:
     """返回候选请求参数、像素和本地检查；显式的 unknown 参数需通过单图试跑。"""
     chosen = dict(selection or {})
     gateway = gateway_row if isinstance(gateway_row, dict) else {}
@@ -261,6 +262,10 @@ def adapt_parameters(model_id: str, selection: dict, gateway_row: dict | None, *
     for name in ("quality", "n", "background", "output_format"):
         value = chosen.get(name)
         omitted = _default(value)
+        if (name == "n" and inherit_single and value == 1 and model in _FOUNDRY_EDIT
+                and operation == "edit" and "n" not in caps):
+            # 该编辑路由默认回一张，且没有声明可显式传入 n。
+            omitted = True
         reason = None
         if not omitted:
             if name == "n" and (type(value) is not int or not 1 <= value <= 10):

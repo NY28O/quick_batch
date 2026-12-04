@@ -132,6 +132,43 @@ class PreparePageTest(PrepareFixture):
         self.assertEqual([row["prompt"] for row in rows].count("单项提示"), 1)
         self.assertTrue(all(row["group_kind"] == "text" and row["params"]["n"] == 1 for row in rows))
 
+    def test_each_group_can_set_images_per_task(self):
+        from PySide6.QtTest import QSignalSpy
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        panel._set_library(self.source, discover_source_images(self.source))
+
+        panel.images.item(0).setCheckState(Qt.CheckState.Checked)
+        panel.images_per_task.setValue(3)
+
+        panel._add_group("shared")
+        panel.reference.setCurrentIndex(2)
+        panel.group_count.setValue(2)
+        panel.images_per_task.setValue(4)
+
+        panel._add_group("text")
+        panel.group_count.setValue(2)
+        panel.images_per_task.setValue(5)
+        panel.prompt.setPlainText("测试提示")
+        self.assertIn(">5<", panel.request_stat.text())
+        self.assertIn(">21<", panel.image_stat.text())
+        for index, count in enumerate((3, 4, 5)):
+            panel.group_list.setCurrentRow(index)
+            self.assertEqual(panel.images_per_task.value(), count)
+
+        spy = QSignalSpy(panel.batch_frozen)
+        panel.freeze.click()
+        self.wait_until(lambda: spy.count() == 1)
+        rows = load_candidate_snapshot(spy.at(0)[0])["selected"]
+        self.assertEqual(
+            [(row["group_kind"], row["params"]["n"]) for row in rows],
+            [("edit", 3), ("shared", 4), ("shared", 4), ("text", 5), ("text", 5)],
+        )
+
     def test_group_cards_and_presets_keep_freeze_visible_at_small_width(self):
         from PySide6.QtCore import QPoint
         from PySide6.QtTest import QTest

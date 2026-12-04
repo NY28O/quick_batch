@@ -308,16 +308,19 @@ class PreparePanel(QWidget):
         self.card_layout.addStretch(1)
         group_scroll.setWidget(card_host)
         left_layout.addWidget(group_scroll, 1)
-        guide = QLabel("共用参考图与纯文生图按张数展开为独立任务，每项固定输出 1 张。")
-        guide.setObjectName("muted")
-        guide.setWordWrap(True)
-        left_layout.addWidget(guide)
         self.splitter.addWidget(left)
 
         self.group_editor = QDialog(self)
         self.group_editor.setObjectName("prepareDialog")
         self.group_editor.resize(760, 610)
         editor_layout = QVBoxLayout(self.group_editor)
+        output_form = QFormLayout()
+        self.images_per_task = QSpinBox()
+        self.images_per_task.setRange(1, 10)
+        self.images_per_task.setAccessibleName("每项回图数")
+        self.images_per_task.valueChanged.connect(self._images_per_task_changed)
+        output_form.addRow("每项回图数", self.images_per_task)
+        editor_layout.addLayout(output_form)
         self.group_stack = QStackedWidget()
         editor_layout.addWidget(self.group_stack, 1)
         edit = QWidget()
@@ -392,7 +395,7 @@ class PreparePanel(QWidget):
         self.group_count.setValue(1)
         self.group_count.valueChanged.connect(self._generated_count_changed)
         generated_form.addRow(self.reference_label, self.reference)
-        generated_form.addRow("任务数量（每项固定 1 张）", self.group_count)
+        generated_form.addRow("任务数量", self.group_count)
         generated_layout.addLayout(generated_form)
         self.generated_list = _GeneratedList()
         self.generated_list.setUniformItemSizes(True)
@@ -816,12 +819,10 @@ class PreparePanel(QWidget):
     def _update_cards(self):
         requests = expected = 0
         thumb_ids = set()
-        count_setting = self._extra_params.get("n", self._extra_params.get("num_images", 1))
-        edit_images = count_setting if type(count_setting) is int and count_setting > 0 else 1
         descriptions = {"edit": "每项使用各自的参考图", "text": "无需参考图，可覆盖单项提示词"}
         for index, (group, card) in enumerate(zip(self.groups, self.cards)):
             kind = group["kind"]
-            per_task = edit_images if kind == "edit" else 1
+            per_task = self._group_image_count(group)
             count = len(group["checks"]) if kind == "edit" else group["count"]
             requests += count
             expected += count * per_task
@@ -989,7 +990,7 @@ class PreparePanel(QWidget):
 
     def _add_group(self, kind):
         group = {"id": uuid4().hex[:12], "kind": kind, "checks": set(), "overrides": {},
-                 "generated": {}, "count": 1, "reference": None}
+                 "generated": {}, "count": 1, "image_count": None, "reference": None}
         self.groups.append(group)
         self.group_list.addItem(GROUP_LABELS[kind])
         self._make_card(group)
@@ -1027,6 +1028,7 @@ class PreparePanel(QWidget):
             if not keep_expansion:
                 self._expanded_group = group["id"] if group else None
             self.group_stack.setEnabled(group is not None)
+            self._refresh_images_per_task()
             edit = group is None or group["kind"] == "edit"
             self.group_stack.setCurrentIndex(0 if edit else 1)
             self.edit_detail.setVisible(edit)
@@ -1065,6 +1067,23 @@ class PreparePanel(QWidget):
         if self._group and not self._group_busy:
             self._group["count"] = count
             self._refresh_generated()
+            self._update_actions()
+
+    def _group_image_count(self, group):
+        if group["image_count"] is not None:
+            return group["image_count"]
+        value = self._extra_params.get("n", self._extra_params.get("num_images", 1))
+        return value if group["kind"] == "edit" and type(value) is int and 1 <= value <= 10 else 1
+
+    def _refresh_images_per_task(self):
+        self.images_per_task.setEnabled(self._group is not None)
+        blocked = self.images_per_task.blockSignals(True)
+        self.images_per_task.setValue(self._group_image_count(self._group) if self._group else 1)
+        self.images_per_task.blockSignals(blocked)
+
+    def _images_per_task_changed(self, value):
+        if self._group is not None:
+            self._group["image_count"] = value
             self._update_actions()
 
     def _generated_selected(self, row):
@@ -1257,8 +1276,8 @@ class PreparePanel(QWidget):
                 valid &= (kind == "text" or bool(group["reference"])) and (
                     default or all(i in group["generated"] for i in range(count)))
             self.group_list.item(index).setText(
-                f"{index + 1:02d}  {GROUP_LABELS[kind]}  ·  {count} 项" +
-                ("  ·  每项 1 张" if kind != "edit" else ""))
+                f"{index + 1:02d}  {GROUP_LABELS[kind]}  ·  {count} 项"
+                f"  ·  每项 {self._group_image_count(group)} 张")
         self._update_cards()
         self.freeze.setEnabled(total > 0 and valid and not self._busy)
         self.save.setText("保存预设" if self._new_named else "保存修改")
@@ -1285,6 +1304,7 @@ class PreparePanel(QWidget):
         self._active_preset = preset
         self._new_named = new
         self._extra_params = dict(preset["params"]) if preset else {}
+        self._refresh_images_per_task()
         self.preset_name.setText(preset["name"] if preset else "")
         self.prompt.setPlainText(preset["prompt"] if preset else "")
         self.image_prompt.setPlainText(preset.get("image_prompt", "") if preset else "")
@@ -1386,7 +1406,8 @@ class PreparePanel(QWidget):
         used = set()
         for group in self.groups:
             kind = group["kind"]
-            meta = {"group_kind": kind, "group_id": group["id"], "group_name": GROUP_LABELS[kind]}
+            meta = {"group_kind": kind, "group_id": group["id"], "group_name": GROUP_LABELS[kind],
+                    "params": {"n": self._group_image_count(group)}}
             if kind == "edit":
                 for number, row in enumerate(self.catalog):
                     if row.task_id not in group["checks"]:
