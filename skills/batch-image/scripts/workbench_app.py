@@ -8,11 +8,13 @@ from tempfile import TemporaryDirectory
 from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QApplication
 
+from batch_image.desktop_version import get_desktop_version
 from workbench_ui import PAGES, WorkbenchWindow
 from workbench_export import build_export
 from workbench_prepare import build_prepare
 from workbench_resource_ui import build_resources
 from workbench_restore import build_restore
+from workbench_settings import build_settings
 from workbench_submit import build_submit
 
 
@@ -28,7 +30,7 @@ def _application():
 
 def page_factories():
     return {"prepare": build_prepare, "submit": build_submit, "restore": build_restore_save,
-            "resources": build_resources}
+            "resources": build_resources, "settings": build_settings}
 
 
 def build_restore_save(window, page):
@@ -52,7 +54,8 @@ def smoke_test(report=None, workspace=None):
                 raise RuntimeError(f"无法打开工作台功能：{key}")
             visited.append(key)
         if report is not None:
-            report.write_text(json.dumps({"platform": app.platformName(), "pages": visited}), encoding="utf-8")
+            report.write_text(json.dumps({"platform": app.platformName(), "pages": visited,
+                                          "version": get_desktop_version()}), encoding="utf-8")
     finally:
         window.close()
     return 0

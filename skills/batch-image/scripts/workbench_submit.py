@@ -4,6 +4,7 @@ import math
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from PySide6.QtCore import QEventLoop, QRect, QSize, QTimer, Qt, QUrl, Signal
@@ -460,7 +461,7 @@ class SubmitController:
         self.tasks = SubmitTaskTable()
         self.tasks.setObjectName("submitTasks")
         self.tasks.setMinimumHeight(150)
-        self.tasks.setHorizontalHeaderLabels(["☐", "任务名称", "参考图", "状态", "任务组", "详情", "出图"])
+        self.tasks.setHorizontalHeaderLabels(["☐", "任务名称", "输入图片", "状态", "任务组", "详情", "出图"])
         self.tasks.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tasks.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tasks.setWordWrap(False)
@@ -1035,8 +1036,13 @@ class SubmitController:
                 name.setToolTip(task_id)
                 self.tasks.setItem(row, TASK, name)
                 relative = task.get("path")
-                reference = QTableWidgetItem(relative or "无需参考图")
-                if relative:
+                shared_reference = task.get("reference_path")
+                if shared_reference:
+                    reference = QTableWidgetItem(f"{Path(shared_reference).name}（共用） · {relative}")
+                    reference.setToolTip(f"原图：{relative}\n共用参考图：{shared_reference}")
+                else:
+                    reference = QTableWidgetItem(relative or "无需参考图")
+                if relative and not shared_reference:
                     reference.setToolTip(relative)
                 self.tasks.setItem(row, REFERENCE, reference)
                 self.tasks.setItem(row, GROUP, QTableWidgetItem(group_name))
@@ -1163,8 +1169,6 @@ class SubmitController:
 
     @staticmethod
     def thumbnail(candidate, relative):
-        from pathlib import Path
-
         if not candidate.get("source_dir"):
             return None
         root = Path(candidate["source_dir"])
@@ -1293,7 +1297,7 @@ class SubmitController:
         for task_id, row in self.rows.items():
             task = self.task_data[task_id]
             searchable = " ".join((task_id, task.get("name") or "", task.get("path") or "",
-                                   task.get("group_name") or "")).casefold()
+                                   task.get("reference_path") or "", task.get("group_name") or "")).casefold()
             hidden = (not all(term in searchable for term in terms)
                       or (group is not None and group != (task.get("group_id") or task.get("group_kind", "edit")))
                       or (state is not None and state != self.task_states[task_id]))
@@ -1908,10 +1912,16 @@ class SubmitController:
             groups.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         for row, group in enumerate(preview.get("groups", ())):
             groups.insertRow(row)
-            values = (group.get("name") or GROUP_KINDS.get(group.get("kind"), group.get("id", "")),
-                      group["request_count"], group["expected_images"])
+            name = group.get("name") or GROUP_KINDS.get(group.get("kind"), group.get("id", ""))
+            reference = group.get("reference_path")
+            if reference:
+                name = f"{name} · {Path(reference).name}"
+            values = (name, group["request_count"], group["expected_images"])
             for col, value in enumerate(values):
-                groups.setItem(row, col, QTableWidgetItem(str(value)))
+                entry = QTableWidgetItem(str(value))
+                if col == 0 and reference:
+                    entry.setToolTip(f"共用参考图：{reference}")
+                groups.setItem(row, col, entry)
         groups.setFixedHeight(24 + 26 * min(groups.rowCount(), 5))
         groups.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         groups.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)

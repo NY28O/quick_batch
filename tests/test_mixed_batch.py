@@ -19,6 +19,71 @@ from batch_image.workbench import create_candidate_snapshot, create_run_snapshot
 
 
 class MixedBatchTest(unittest.TestCase):
+    def test_shared_edits_send_both_frozen_files_only_when_unchanged(self):
+        posts = []
+        response = None
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply(json.dumps({"data": [{"id": "fixture"}]}).encode())
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                posts.append((self.path, body))
+                self.reply(response)
+
+            def reply(self, content):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            root = Path(temp).resolve()
+            source = root / "source"
+            source.mkdir()
+            original = source / "original.png"
+            reference = root / "reference.png"
+            Image.new("RGB", (3, 4)).save(original)
+            Image.new("RGB", (5, 6)).save(reference)
+            original_bytes, reference_bytes = original.read_bytes(), reference.read_bytes()
+            response = json.dumps({"data": [{"b64_json": base64.b64encode(original_bytes).decode()}]}).encode()
+            batch = root / "batch"
+            create_candidate_snapshot(source, [
+                {"id": "one", "path": original.name, "group_kind": "shared", "reference_path": str(reference)},
+            ], {"prompt": "fixture"}, batch)
+            gateway = Gateway(f"http://127.0.0.1:{server.server_port}/v1", "fixture")
+            from batch_image.capabilities import Catalog
+            catalog = Catalog({"fixture": {"id": "fixture"}}, source="gateway")
+            preview = preview_run(batch, ["one"], gateway.endpoint, catalog, "fixture", "default", 1)
+            self.assertFalse(posts)
+            self.assertFalse((batch / "runs").exists())
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            thread.start()
+            try:
+                for path, data, role in ((original, original_bytes, "候选原图"),
+                                         (reference, reference_bytes, "候选共用参考图")):
+                    with self.subTest(role=role):
+                        Image.new("RGB", (7, 8)).save(path)
+                        try:
+                            with self.assertRaisesRegex(ValueError, f"{role}已变更：one"):
+                                execute_run(batch, preview, gateway)
+                            self.assertFalse(posts)
+                        finally:
+                            path.write_bytes(data)
+                self.assertEqual(execute_run(batch, preview, gateway)["counts"], {"done": 1})
+                [(route, body)] = posts
+                self.assertEqual(route, "/v1/images/edits")
+                self.assertEqual(body.count(b'name="image[]"'), 2)
+                self.assertLess(body.index(b'filename="original.png"'), body.index(b'filename="reference.png"'))
+                self.assertLess(body.index(original_bytes), body.index(reference_bytes))
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_generated_group_output_count_can_be_frozen_per_task(self):
         pixel = io.BytesIO()
         Image.new("RGB", (8, 8)).save(pixel, "PNG")
@@ -71,7 +136,7 @@ class MixedBatchTest(unittest.TestCase):
             (source / "original.png").write_bytes(pixel.getvalue())
             batch = root / "batch"
             candidate = create_candidate_snapshot(source, [
-                {"id": "old", "path": "original.png", "prompt": "old-task-prompt"},
+                {"id": "old", "path": "original.png", "prompt": "old-task-prompt", "group_kind": "shared"},
                 {"id": "new", "path": "original.png", "prompt": "new-task-prompt"},
             ], {"prompt": "fixture"}, batch)
             gateway = Gateway(f"http://127.0.0.1:{server.server_port}/v1", "fixture")
@@ -106,6 +171,7 @@ class MixedBatchTest(unittest.TestCase):
                 self.assertEqual(len(posts), 2)
                 self.assertIn(b"new-task-prompt", posts[0])
                 self.assertIn(b"old-task-prompt", posts[1])
+                self.assertEqual(posts[1].count(b'name="image[]"'), 1)
             finally:
                 server.shutdown()
                 thread.join()

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -75,6 +76,104 @@ class WorkbenchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.freeze()
         self.assertFalse(self.batch.exists())
+
+    def shared_reference(self):
+        reference = self.root / "reference.png"
+        Image.new("RGBA", (5, 6), (1, 2, 3, 255)).save(reference)
+        for task in self.selected:
+            task.update(group_kind="shared", group_id="shared", reference_path=str(reference))
+        return reference
+
+    def test_shared_candidate_freezes_originals_and_group_reference(self):
+        reference = self.shared_reference()
+        rows = self.freeze()["selected"]
+        self.assertEqual([row["path"] for row in rows], ["a.png", "b.png"])
+        for row in rows:
+            self.assertEqual(row["reference_path"], str(reference))
+            self.assertEqual(row["reference_size"], {"width": 5, "height": 6})
+            self.assertEqual(row["reference_sha256"], hashlib.sha256(reference.read_bytes()).hexdigest())
+        self.assertEqual(load_candidate_snapshot(self.batch)["selected"], rows)
+
+    def test_shared_candidate_rejects_unreadable_or_relative_reference(self):
+        reference = self.shared_reference()
+        self.selected.pop()
+        bad = self.root / "bad.png"
+        bad.write_bytes(b"not an image")
+        empty = self.root / "empty.png"
+        empty.touch()
+        for path in (reference.name, self.root, bad, empty):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "共用参考图"):
+                self.selected[0]["reference_path"] = str(path)
+                self.freeze()
+        self.assertFalse(self.batch.exists())
+
+    def test_shared_candidate_rejects_combined_input_over_50_mib(self):
+        reference = self.shared_reference()
+        self.selected.pop()
+        with reference.open("ab") as stream:
+            stream.truncate(50 * 1024 * 1024)
+        with self.assertRaisesRegex(ValueError, "总大小.*50 MiB"):
+            self.freeze()
+        self.assertFalse(self.batch.exists())
+
+    def test_shared_group_rejects_different_reference_paths(self):
+        reference = self.shared_reference()
+        other = self.root / "other.png"
+        other.write_bytes(reference.read_bytes())
+        self.selected[1]["path"] = "a.png"
+        self.selected[1]["reference_path"] = str(other)
+        with self.assertRaisesRegex(ValueError, "同一任务组.*共用参考图"):
+            self.freeze()
+
+    def test_loading_shared_candidate_rejects_partial_reference_identity(self):
+        self.shared_reference()
+        self.selected.pop()
+        result = self.freeze()
+        row = result["selected"][0]
+        row.pop("reference_sha256", None)
+        (self.batch / "candidate.json").write_text(json.dumps(result), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "共用参考图"):
+            load_candidate_snapshot(self.batch)
+
+    def test_loading_shared_candidate_rejects_different_reference_hashes(self):
+        self.shared_reference()
+        result = self.freeze()
+        result["selected"][1]["reference_sha256"] = "a" * 64
+        (self.batch / "candidate.json").write_text(json.dumps(result), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "同一任务组.*共用参考图"):
+            load_candidate_snapshot(self.batch)
+
+    def test_loading_shared_candidate_rejects_non_shared_row_in_dual_image_group(self):
+        self.shared_reference()
+        result = self.freeze()
+        other = result["selected"][1]
+        for key in ("reference_path", "reference_sha256", "reference_size"):
+            other.pop(key)
+        other["group_kind"] = "edit"
+        (self.batch / "candidate.json").write_text(json.dumps(result), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "同一任务组.*共用参考图"):
+            load_candidate_snapshot(self.batch)
+
+    def test_loading_shared_candidate_rejects_legacy_row_in_dual_image_group(self):
+        self.shared_reference()
+        result = self.freeze()
+        for key in ("reference_path", "reference_sha256", "reference_size"):
+            result["selected"][1].pop(key)
+        (self.batch / "candidate.json").write_text(json.dumps(result), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "同一任务组.*共用参考图"):
+            load_candidate_snapshot(self.batch)
+
+    def test_run_rejects_changed_or_missing_shared_reference(self):
+        reference = self.shared_reference()
+        self.selected.pop()
+        self.freeze()
+        run = self.run_snapshot(["a"])
+        Image.new("RGB", (3, 4)).save(reference)
+        with self.assertRaisesRegex(ValueError, "共用参考图已变更：a"):
+            validate_run_sources(self.batch, run["run_id"])
+        reference.unlink()
+        with self.assertRaisesRegex(ValueError, "无法读取.*共用参考图：a"):
+            validate_run_sources(self.batch, run["run_id"])
 
     def test_run_snapshots_are_independent_and_make_no_artifact_directories(self):
         self.freeze()

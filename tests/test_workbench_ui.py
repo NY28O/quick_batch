@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/batch-image/scripts'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'skills/batch-image/scripts'))
 
 try:
     from PySide6.QtWidgets import QApplication
@@ -23,7 +24,7 @@ class WorkbenchWindowTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_navigate_four_pages_without_network_or_writes(self):
+    def test_navigate_five_pages_without_network_or_writes(self):
         from workbench_ui import WorkbenchWindow
 
         with tempfile.TemporaryDirectory() as directory, patch.object(socket, 'getaddrinfo', side_effect=AssertionError('离线窗口不应联网')):
@@ -31,7 +32,7 @@ class WorkbenchWindowTest(unittest.TestCase):
             window = WorkbenchWindow(workspace)
             try:
                 self.assertNotIn('export', window.navigation_buttons)
-                for index, (key, title) in enumerate((('prepare', '批次准备'), ('submit', '批量提交'), ('restore', '图片恢复与另保存'), ('resources', '资源管理'))):
+                for index, (key, title) in enumerate((('prepare', '批次准备'), ('submit', '批量提交'), ('restore', '图片恢复与另保存'), ('resources', '资源管理'), ('settings', '设置与更新'))):
                     window.navigation_buttons[key].click()
                     self.assertEqual(window.current_page, key)
                     self.assertEqual(window.stack.currentIndex(), index)
@@ -46,7 +47,41 @@ class WorkbenchWindowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'report.json'
             self.assertEqual(smoke_test(report), 0)
-            self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['pages'], ['prepare', 'submit', 'restore', 'resources'])
+            result = json.loads(report.read_text(encoding='utf-8'))
+            self.assertEqual(result['pages'], ['prepare', 'submit', 'restore', 'resources', 'settings'])
+            metadata = json.loads((ROOT / '.codex-plugin/plugin.json').read_text(encoding='utf-8'))
+            self.assertEqual(result['version'], metadata['version'])
+
+    def test_settings_checks_only_on_click_and_opens_release_only_on_request(self):
+        from time import monotonic, sleep
+        from workbench_app import page_factories
+        from workbench_ui import WorkbenchWindow
+        from batch_image.workbench_update import ReleaseInfo
+
+        with tempfile.TemporaryDirectory() as directory:
+            window = WorkbenchWindow(Path(directory), page_factories=page_factories())
+            try:
+                update = ReleaseInfo("v9.1.0", "2026-12-07T00:00:00Z", "<b>notes</b>")
+                with patch("workbench_settings.check_update", return_value=update) as check, \
+                        patch("workbench_settings.QDesktopServices.openUrl", return_value=True) as open_page:
+                    window.navigation_buttons["settings"].click()
+                    self.app.processEvents()
+                    check.assert_not_called()
+                    panel = window.pages["settings"].settings
+                    self.assertFalse(panel.open_release.isEnabled())
+                    panel.check.click()
+                    deadline = monotonic() + 3
+                    while not panel.open_release.isEnabled() and monotonic() < deadline:
+                        self.app.processEvents()
+                        sleep(.01)
+                    self.assertEqual(panel.latest.text(), "v9.1.0")
+                    self.assertEqual(panel.notes.toPlainText(), "<b>notes</b>")
+                    open_page.assert_not_called()
+                    panel.open_release.click()
+                    self.assertEqual(open_page.call_args.args[0].toString(), update.page_url)
+            finally:
+                window.close()
+                window.pool.waitForDone(3000)
 
     def test_fast_navigation_shows_target_and_skips_stale_enter_callback(self):
         from PySide6.QtTest import QTest

@@ -111,6 +111,170 @@ class PreparePageTest(PrepareFixture):
         self.assertTrue(window.pool.waitForDone(5000))
         self.app.processEvents()
 
+    def test_shared_reference_rejects_file_with_unsupported_suffix(self):
+        from workbench_prepare import _ReferenceDropZone
+
+        path = self.root / "reference.bin"
+        Image.new("RGB", (7, 8)).save(path, "PNG")
+        widget = _ReferenceDropZone()
+        self.assertFalse(widget.set_path(path))
+        self.assertIsNone(widget.path)
+
+    def test_shared_group_freezes_selected_originals_with_one_reference(self):
+        from PySide6.QtTest import QSignalSpy
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        self.assertFalse(panel.has_unfrozen_draft())
+        panel._set_library(self.source, discover_source_images(self.source))
+        reference = self.root / "shared-reference.png"
+        Image.new("RGBA", (7, 8)).save(reference)
+        group = panel._add_group("shared")
+        panel._edit_group(group)
+        self.assertTrue(panel.images.isVisible())
+        self.assertFalse(panel.group_count.isVisible())
+        self.assertFalse(panel.generated_list.isVisible())
+        panel.shared_reference.set_path(reference)
+        panel.images_per_task.setValue(3)
+        panel.prompt.setPlainText("批量提示")
+        self.assertFalse(panel.freeze.isEnabled())
+        self.assertIn("勾选", panel.status.text())
+        panel.images.item(0).setCheckState(Qt.CheckState.Checked)
+        panel.images.item(1).setCheckState(Qt.CheckState.Checked)
+        panel.images.setCurrentRow(1)
+        panel.override.setPlainText("第二张提示")
+        panel.shared_reference.clear()
+        self.assertFalse(panel.freeze.isEnabled())
+        self.assertIn("共用参考图", panel.status.text())
+        panel.shared_reference.set_path(reference)
+        panel.group_editor.accept()
+        self.assertTrue(panel.has_unfrozen_draft())
+        spy = QSignalSpy(panel.batch_frozen)
+        panel.freeze.click()
+        self.wait_until(lambda: spy.count() == 1)
+        rows = load_candidate_snapshot(spy.at(0)[0])["selected"]
+        self.assertEqual([(row["path"], row["name"], row["prompt"]) for row in rows],
+                         [("7-01.png", "7-01.png", "批量提示"), ("7-02.png", "7-02.png", "第二张提示")])
+        self.assertTrue(all(row["group_kind"] == "shared" and row["params"]["n"] == 3 for row in rows))
+        self.assertEqual({row["reference_path"] for row in rows}, {str(reference)})
+        self.assertFalse(panel.has_unfrozen_draft())
+        panel.prompt.setPlainText("修改提示")
+        self.assertTrue(panel.has_unfrozen_draft())
+
+    def test_reference_zone_uses_first_valid_drop_and_preserves_selection_on_bad_file(self):
+        from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl
+        from PySide6.QtGui import QDragEnterEvent, QDropEvent
+        from PySide6.QtWidgets import QApplication
+        from workbench_prepare import _ReferenceDropZone
+
+        zone = _ReferenceDropZone()
+        invalid = self.root / "error.png"
+        invalid.write_bytes(b"not an image")
+        first, second = self.source / "7-01.png", self.source / "7-02.png"
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path)) for path in (invalid, first, second)])
+        args = (Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        drag = QDragEnterEvent(QPoint(5, 5), *args)
+        QApplication.sendEvent(zone, drag)
+        self.assertTrue(drag.isAccepted())
+        event = QDropEvent(QPointF(5, 5), *args)
+        QApplication.sendEvent(zone, event)
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(zone.path, first)
+        self.assertIn("第一张", zone.message.text())
+        self.assertFalse(zone.preview.pixmap().isNull())
+        with patch("workbench_prepare.QFileDialog.getOpenFileName", return_value=(str(invalid), "")):
+            zone.choose.click()
+        self.assertEqual(zone.path, first)
+        self.assertIn("无法读取", zone.message.text())
+        with patch("workbench_prepare.QFileDialog.getOpenFileName", return_value=(str(second), "")):
+            zone.choose.click()
+        self.assertEqual(zone.path, second)
+        zone.clear_button.click()
+        self.assertIsNone(zone.path)
+
+    def test_library_switch_retains_valid_reference_and_clears_unreadable_reference(self):
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        panel._set_library(self.source, discover_source_images(self.source))
+        valid, broken = self.root / "valid.png", self.root / "broken.png"
+        for path in (valid, broken):
+            Image.new("RGB", (5, 5)).save(path)
+        first = panel._add_group("shared")
+        panel.shared_reference.set_path(broken)
+        second = panel._add_group("shared")
+        panel.shared_reference.set_path(valid)
+        panel.images.item(0).setCheckState(Qt.CheckState.Checked)
+        broken.write_bytes(b"not an image anymore")
+
+        new_source = self.root / "new-source"
+        new_source.mkdir()
+        panel._set_library(new_source, discover_source_images(new_source))
+        self.assertIsNone(first["reference_path"])
+        self.assertEqual(second["reference_path"], valid)
+        self.assertEqual(panel.shared_reference.path, valid)
+        self.assertFalse(second["checks"])
+        self.assertFalse(panel.freeze.isEnabled())
+
+    def test_group_management_deletes_only_confirmed_selected_drafts(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QMessageBox
+        from workbench_prepare import build_prepare
+        from workbench_ui import WorkbenchWindow
+
+        window = WorkbenchWindow(self.workspace, page_factories={"prepare": build_prepare})
+        self.addCleanup(self.close_window, window)
+        panel = window.pages["prepare"].prepare
+        window.show()
+        panel._set_library(self.source, discover_source_images(self.source))
+        shared = panel._add_group("shared")
+        reference = self.root / "reference.png"
+        Image.new("RGB", (5, 5)).save(reference)
+        panel.shared_reference.set_path(reference)
+        frozen_dir = self.workspace / "batches" / "frozen"
+        frozen_dir.mkdir(parents=True)
+        frozen_file = frozen_dir / "kept.dat"
+        frozen_file.write_bytes(b"frozen")
+        panel._add_group("text")
+        panel.manage_groups.click()
+        self.assertFalse(panel.delete_groups.isEnabled())
+        head = panel.cards[0]["head"]
+        QTest.mouseClick(head, Qt.MouseButton.LeftButton, pos=head.rect().center())
+        panel.cards[2]["selected"].click()
+        self.assertEqual(panel.group_stat.text(), "已选 2 / 3 组")
+        with patch("workbench_prepare.QMessageBox.question",
+                   side_effect=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]) as confirm:
+            panel.delete_groups.click()
+            self.assertEqual(len(panel.groups), 3)
+            self.assertTrue(panel.cards[0]["selected"].isChecked())
+            panel.delete_groups.click()
+        self.assertEqual(confirm.call_count, 2)
+        self.assertEqual(panel.groups, [shared])
+        self.assertEqual(len(panel.cards), 1)
+        self.assertEqual(panel.group_list.currentRow(), 0)
+        self.assertFalse(panel.delete_groups.isEnabled())
+        self.assertEqual(panel.shared_reference.path, reference)
+        self.assertEqual(frozen_file.read_bytes(), b"frozen")
+        self.assertTrue(reference.is_file())
+        self.assertTrue((self.source / "7-01.png").is_file())
+        panel.cards[0]["selected"].click()
+        panel.manage_groups.click()
+        panel.manage_groups.click()
+        self.assertFalse(panel.cards[0]["selected"].isChecked())
+        panel.cards[0]["selected"].click()
+        with patch("workbench_prepare.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            panel.delete_groups.click()
+        self.assertEqual(panel.groups, [])
+        self.assertFalse(panel.freeze.isEnabled())
+        self.assertTrue(reference.is_file())
+
     def test_generated_group_freezes_without_library_and_overrides_one_task(self):
         from PySide6.QtTest import QSignalSpy
         from workbench_prepare import build_prepare
@@ -146,8 +310,9 @@ class PreparePageTest(PrepareFixture):
         panel.images_per_task.setValue(3)
 
         panel._add_group("shared")
-        panel.reference.setCurrentIndex(2)
-        panel.group_count.setValue(2)
+        panel.shared_reference.set_path(self.source / "10-1.png")
+        for index in (0, 1):
+            panel.images.item(index).setCheckState(Qt.CheckState.Checked)
         panel.images_per_task.setValue(4)
 
         panel._add_group("text")
@@ -184,8 +349,8 @@ class PreparePageTest(PrepareFixture):
         panel._set_library(self.source, discover_source_images(self.source))
         panel._check_filtered()
         panel._add_group("shared")
-        panel.reference.setCurrentIndex(1)
-        panel.group_count.setValue(80)
+        panel.shared_reference.set_path(self.source / "7-01.png")
+        panel._check_filtered()
         panel._add_group("text")
         panel.group_count.setValue(80)
         panel.prompt.setPlainText("批量提示词")
@@ -200,8 +365,8 @@ class PreparePageTest(PrepareFixture):
         QTest.keyClick(head, Qt.Key.Key_Space)
         self.assertFalse(panel.cards[1]["body"].isVisible())
         self.assertFalse(hasattr(panel, "style_prompt"))
-        self.assertIn("164", panel.request_stat.text())
-        self.assertIn("164", panel.image_stat.text())
+        self.assertIn("88", panel.request_stat.text())
+        self.assertIn("88", panel.image_stat.text())
         sizes = panel.splitter.sizes()
         handle = panel.splitter.handle(1)
         point = handle.rect().center()
@@ -212,8 +377,8 @@ class PreparePageTest(PrepareFixture):
         edit = next(button for button in panel.cards[1]["head"].findChildren(QPushButton) if button.text() == "编辑组")
         edit.click()
         self.wait_until(panel.group_editor.isVisible)
-        self.assertEqual(panel.group_count.value(), 80)
-        self.assertIsNotNone(panel.reference.currentData())
+        self.assertFalse(panel.group_count.isVisible())
+        self.assertEqual(panel.shared_reference.path, self.source / "7-01.png")
         panel.group_editor.accept()
         window.resize(840, 600)
         self.wait_until(lambda: panel.presets_drawer.isVisible())

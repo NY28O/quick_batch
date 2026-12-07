@@ -38,6 +38,32 @@ def wait_for(app, condition, timeout=5):
 
 @unittest.skipIf(QApplication is None, '请安装桌面依赖')
 class SubmitPageTests(unittest.TestCase):
+    def test_shared_input_cell_identifies_both_images_and_searches_the_reference(self):
+        from workbench_submit import REFERENCE, build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            window = WorkbenchWindow(root, page_factories={"submit": build_submit}, smoke=True)
+            try:
+                reference = str(root / "暖色样式.png")
+                panel = window.pages["submit"].submit
+                panel.batch.addItem("测试", (root, {"selected": [
+                    {"id": "a", "path": "原图.png", "group_kind": "shared", "reference_path": reference},
+                    {"id": "b", "path": "other.png"},
+                ]}))
+                item = panel.tasks.item(panel.rows["a"], REFERENCE)
+                self.assertIn("暖色样式.png", item.text())
+                self.assertIn("原图：原图.png", item.toolTip())
+                self.assertIn("共用参考图：" + reference, item.toolTip())
+                panel.search.setText("暖色样式")
+                self.assertFalse(panel.tasks.isRowHidden(panel.rows["a"]))
+                self.assertTrue(panel.tasks.isRowHidden(panel.rows["b"]))
+                app.processEvents()
+            finally:
+                window.close()
+
     def test_initial_loading_keeps_navigation_and_send_safe_and_discards_stale_results(self):
         from batch_image.capabilities import Catalog
         from workbench_submit import build_submit

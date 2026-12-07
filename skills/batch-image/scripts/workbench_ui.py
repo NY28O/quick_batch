@@ -17,9 +17,11 @@ PAGES = {
     "submit": ("批量提交", "选择任务并核对请求数，确认后再发送至网关。"),
     "restore": ("图片恢复与另保存", "查看有效回图、补齐缺口，再把所需图片保存到本地目录。"),
     "resources": ("资源管理", "查看已登记产物的位置与占用，按批次、类型或勾选范围清理。"),
+    "settings": ("设置与更新", ""),
 }
 
 NAV_ICONS = {
+    "settings": '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
     "prepare": '<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18m-11 4h6m-6 3h4M8 3v4m8-4v4"/>',
     "submit": '<path d="m21 3-6.4 18-3.9-8.9L2 8.6 21 3zM21 3 10.7 12.1"/>',
     "restore": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="m3 17 5-5 5 5 3-3 5 5"/><circle cx="15" cy="8" r="1.1"/>',
@@ -143,10 +145,11 @@ class WorkbenchPage(QWidget):
         label = QLabel(title)
         label.setObjectName("title")
         heading_text.addWidget(label)
-        description = QLabel(description)
-        description.setObjectName("subtle")
-        description.setWordWrap(True)
-        heading_text.addWidget(description)
+        if description:
+            subtitle = QLabel(description)
+            subtitle.setObjectName("subtle")
+            subtitle.setWordWrap(True)
+            heading_text.addWidget(subtitle)
         heading.addLayout(heading_text, 1)
         self.heading_actions = QHBoxLayout()
         self.heading_actions.setSpacing(8)

@@ -13,7 +13,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from .manifest import RESERVED, TASK_ID, canonical, read_json, read_source, sha
+from .manifest import MAX_INPUT, RESERVED, TASK_ID, canonical, read_json, read_source, sha
 from .runner import batch_lock
 
 
@@ -24,6 +24,7 @@ _RUNTIME_KEYS = {
 _LOCAL_KINDS = ("raw", "restore", "compare", "exports")
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
 GROUP_LABELS = {"edit": "逐张改图", "shared": "共用一张参考图", "text": "纯文生图"}
+_REFERENCE_FIELDS = ("reference_path", "reference_sha256", "reference_size")
 _registry_guard = threading.Lock()
 
 
@@ -220,10 +221,33 @@ def _source(path: Path, task: dict) -> tuple[Path, bytes]:
         raise ValueError(f"无法读取候选原图：{task.get('id')}") from exc
 
 
-def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], preset: dict, batch_dir: Path) -> dict:
-    """selected 每项为 id、相对 path，以及可选的 prompt 和 params 覆盖。"""
+def _reference(path: Path, task_id: str) -> tuple[Path, bytes]:
+    try:
+        path = _checked(path)
+        return path, read_source(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取候选共用参考图：{task_id}") from exc
+
+
+def _image_size(data: bytes, label: str) -> dict:
     from PIL import Image
 
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"{label}无效") from exc
+    return {"width": width, "height": height}
+
+
+def _check_input_size(original: int, reference: int, task_id: str) -> None:
+    if original + reference > MAX_INPUT:
+        raise ValueError(f"单个请求输入文件总大小超过 50 MiB：{task_id}")
+
+
+def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], preset: dict, batch_dir: Path) -> dict:
+    """selected 每项为 id、相对 path，以及可选的 prompt 和 params 覆盖。"""
     source_dir = _checked(source_dir) if source_dir is not None else None
     batch_dir = _checked(batch_dir, missing_ok=True)
     if source_dir is not None and (not source_dir.is_dir() or batch_dir.is_relative_to(source_dir)):
@@ -241,6 +265,7 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
     defaults.update(_params(preset.get("params", {})))
     frozen_preset["params"] = defaults
     rows, seen, sources, groups = [], set(), {}, {}
+    references = {}
     for task in selected:
         if not isinstance(task, dict):
             raise ValueError("候选项须为任务对象")
@@ -258,6 +283,11 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
         if kind not in GROUP_LABELS:
             raise ValueError("未知任务组类型")
         path = task.get("path")
+        reference_identity = {}
+        if "reference_path" in task and kind != "shared":
+            raise ValueError("仅共享任务可以指定共用参考图")
+        if any(field in task for field in _REFERENCE_FIELDS[1:]):
+            raise ValueError("共用参考图的校验值和尺寸由冻结时生成")
         if kind == "text":
             if path is not None:
                 raise ValueError("纯文生图任务无需参考图")
@@ -268,20 +298,29 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
             key = _relative(path).as_posix()
             if key not in sources:
                 source, data = _source(source_dir, task)
-                try:
-                    with Image.open(io.BytesIO(data)) as image:
-                        width, height = image.size
-                        image.verify()
-                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-                    raise ValueError(f"候选原图无效：{source}") from exc
-                sources[key] = {"path": source.relative_to(source_dir).as_posix(), "sha256": sha(data),
-                                "size": {"width": width, "height": height}}
-            identity = sources[key]
+                sources[key] = ({"path": source.relative_to(source_dir).as_posix(), "sha256": sha(data),
+                                 "size": _image_size(data, f"候选原图 {source}")}, len(data))
+            identity, source_bytes = sources[key]
+            if kind == "shared" and "reference_path" in task:
+                value = task["reference_path"]
+                if (not isinstance(value, (str, Path)) or not Path(value).is_absolute()
+                        or ".." in Path(value).parts):
+                    raise ValueError(f"共用参考图必须是绝对路径：{task_id}")
+                reference = Path(value)
+                if reference not in references:
+                    reference_path, reference_data = _reference(reference, task_id)
+                    references[reference] = ({
+                        "reference_path": str(reference_path),
+                        "reference_sha256": sha(reference_data),
+                        "reference_size": _image_size(reference_data, f"候选共用参考图 {task_id}"),
+                    }, len(reference_data))
+                reference_identity, reference_bytes = references[reference]
+                _check_input_size(source_bytes, reference_bytes, task_id)
         if kind in {"shared", "text"} or "n" in task_params:
             params.pop("num_images", None)
         if kind in {"shared", "text"}:
             params["n"] = task_params.get("n", 1)
-        row = {"id": task_id, "prompt": prompt, "params": params, **identity}
+        row = {"id": task_id, "prompt": prompt, "params": params, **identity, **reference_identity}
         if "group_kind" in task:
             group_id = task.get("group_id", kind)
             group_name = task.get("group_name", GROUP_LABELS[kind])
@@ -289,7 +328,8 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
             if (not isinstance(group_id, str) or not TASK_ID.fullmatch(group_id)
                     or any(not isinstance(value, str) or not value.strip() for value in (group_name, name))):
                 raise ValueError("任务组标识或名称无效")
-            signature = (kind, group_name, identity["path"] if kind == "shared" else None)
+            shared_identity = (reference_identity or identity["path"]) if kind == "shared" else None
+            signature = (kind, group_name, shared_identity)
             if groups.setdefault(group_id, signature) != signature:
                 raise ValueError("同一任务组须使用一致的类型、名称和共用参考图")
             row.update(group_id=group_id, group_kind=kind, group_name=group_name, name=name)
@@ -312,6 +352,35 @@ def load_candidate_snapshot(batch_dir: Path) -> dict:
     if not (isinstance(source, str) and Path(source).is_absolute()) and (
             source is not None or any(row.get("group_kind") != "text" for row in result["selected"])):
         raise ValueError("候选快照原图库无效")
+    groups, shared = {}, set()
+    for row in result["selected"]:
+        kind = row.get("group_kind", "edit")
+        group_id = row.get("group_id", kind)
+        present = [field in row for field in _REFERENCE_FIELDS]
+        if any(present):
+            if kind != "shared" or not all(present):
+                raise ValueError("共用参考图字段必须成组存在")
+            path = row["reference_path"]
+            size = row["reference_size"]
+            if (not isinstance(path, str) or not Path(path).is_absolute()
+                    or ".." in Path(path).parts
+                    or not isinstance(row["reference_sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", row["reference_sha256"])
+                    or not isinstance(size, dict) or set(size) != {"width", "height"}
+                    or not all(type(size[key]) is int and size[key] > 0 for key in size)):
+                raise ValueError("共用参考图字段无效")
+            if not isinstance(group_id, str) or not TASK_ID.fullmatch(group_id):
+                raise ValueError("共用参考图任务组标识无效")
+            shared.add(group_id)
+            signature = (kind, row.get("group_name"), path, row["reference_sha256"], size)
+        else:
+            signature = None
+        if isinstance(group_id, str):
+            groups.setdefault(group_id, []).append(signature)
+    for group_id in shared:
+        signatures = groups[group_id]
+        if any(signature != signatures[0] for signature in signatures[1:]):
+            raise ValueError("同一任务组须使用一致的类型、名称和共用参考图")
     return result
 
 
@@ -327,6 +396,7 @@ def _selected(candidate: dict, ids: list[str]) -> list[dict]:
 def _verify(candidate: dict, ids: list[str]) -> list[dict]:
     source_dir = Path(candidate["source_dir"]) if candidate.get("source_dir") else None
     jobs, checked = [], {}
+    references = {}
     for task in _selected(candidate, ids):
         if task.get("group_kind") == "text":
             jobs.append({**task, "source_path": None})
@@ -334,10 +404,19 @@ def _verify(candidate: dict, ids: list[str]) -> list[dict]:
         key = task["path"]
         if key not in checked:
             path, data = _source(source_dir, task)
-            checked[key] = (path, sha(data))
-        path, digest = checked[key]
+            checked[key] = (path, sha(data), len(data))
+        path, digest, source_bytes = checked[key]
         if digest != task.get("sha256"):
             raise ValueError(f"候选原图已变更：{task['id']}")
+        if task.get("group_kind") == "shared" and "reference_path" in task:
+            reference = task["reference_path"]
+            if reference not in references:
+                _, reference_data = _reference(Path(reference), task["id"])
+                references[reference] = (sha(reference_data), len(reference_data))
+            reference_digest, reference_bytes = references[reference]
+            if reference_digest != task["reference_sha256"]:
+                raise ValueError(f"候选共用参考图已变更：{task['id']}")
+            _check_input_size(source_bytes, reference_bytes, task["id"])
         jobs.append({**task, "source_path": str(path)})
     return jobs
 

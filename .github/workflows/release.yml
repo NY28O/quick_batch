@@ -48,10 +48,12 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -B -m unittest discover -s tests -v
       - name: 构建 Windows EXE
-        run: >-
-          python -B -m PyInstaller --noconfirm --onefile --windowed --noupx
-          --name BatchImageExport --distpath dist skills/batch-image/scripts/export_ui.pyw
-      - name: 离线验证 EXE 的四个页面
+        run: |
+          $metadata = (Resolve-Path -LiteralPath '.codex-plugin/plugin.json').Path
+          python -B -m PyInstaller --noconfirm --onefile --windowed --noupx `
+            --name BatchImageExport --distpath dist --add-data "${metadata}:." `
+            skills/batch-image/scripts/export_ui.pyw
+      - name: 离线验证 EXE 的五个页面及构建版本
         run: ./scripts/smoke-export-ui.ps1 -ExePath ./dist/BatchImageExport.exe
       - name: 生成校验文件
         run: |

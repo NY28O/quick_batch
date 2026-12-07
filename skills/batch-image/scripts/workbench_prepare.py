@@ -1,13 +1,15 @@
 """桌面工作台：选择图库、编辑预设和冻结候选。"""
 
 from datetime import datetime
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PIL import Image
+from PySide6.QtGui import QColor, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListView, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
@@ -17,7 +19,7 @@ from PySide6.QtWidgets import (
 from batch_image.catalog_workspace import (
     discover_source_images, filter_source_images, list_presets, make_thumbnail, save_preset,
 )
-from batch_image.workbench import GROUP_LABELS, compose_preset_prompt, create_candidate_snapshot
+from batch_image.workbench import GROUP_LABELS, _checked, compose_preset_prompt, create_candidate_snapshot
 
 
 _PAGE_SIZE = 48
@@ -204,6 +206,109 @@ class _GeneratedList(QListView):
         return self.currentIndex().row()
 
 
+@lru_cache(maxsize=64)
+def _verified_reference_image(path, file_stat):
+    try:
+        with Image.open(path, formats=("PNG", "JPEG", "WEBP")) as opened:
+            opened.verify()
+        return True
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+
+
+def _reference_is_valid(path):
+    if path is None or ".." in path.parts or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        return False
+    try:
+        path = _checked(path)
+        if not path.is_file():
+            return False
+        info = path.stat()
+        key = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+        return 0 < info.st_size <= 50 * 1024 ** 2 and _verified_reference_image(path, key)
+    except (OSError, ValueError):
+        return False
+
+
+class _ReferenceDropZone(QFrame):
+    pathChanged = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path = None
+        self.setAcceptDrops(True)
+        self.setObjectName("prepareReference")
+        self.setStyleSheet("QFrame#prepareReference { border: 1px dashed #5d587b; border-radius: 6px; }")
+        layout = QHBoxLayout(self)
+        self.preview = QLabel()
+        self.preview.setFixedSize(72, 54)
+        self.message = QLabel("拖入参考图，或选择文件")
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.message.setWordWrap(True)
+        self.message.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.choose = QPushButton("选择文件")
+        self.clear_button = QPushButton("清除")
+        self.clear_button.setEnabled(False)
+        self.choose.clicked.connect(self._choose)
+        self.clear_button.clicked.connect(self.clear)
+        layout.addWidget(self.preview)
+        layout.addWidget(self.message, 1)
+        layout.addWidget(self.choose)
+        layout.addWidget(self.clear_button)
+
+    def _set_path(self, path):
+        path = Path(path).absolute()
+        try:
+            if not _reference_is_valid(path):
+                raise ValueError("无效参考图")
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            reader.setScaledSize(reader.size().scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio))
+            pix = QPixmap.fromImage(reader.read())
+            if pix.isNull():
+                raise ValueError("无效参考图")
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            self.message.setText("无法读取参考图")
+            return False
+        self.path = path
+        self.preview.setPixmap(pix)
+        self.message.setText(f"已选择：{path.name}")
+        self.message.setToolTip(str(path))
+        self.clear_button.setEnabled(True)
+        self.pathChanged.emit(path)
+        return True
+
+    def set_path(self, path):
+        return self._set_path(path)
+
+    def clear(self):
+        self.path = None
+        self.preview.clear()
+        self.message.setText("拖入参考图，或选择文件")
+        self.message.setToolTip("")
+        self.clear_button.setEnabled(False)
+        self.pathChanged.emit(None)
+
+    def _choose(self):
+        result, _ = QFileDialog.getOpenFileName(self, "选择共用参考图", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+        if result:
+            self._set_path(result)
+
+    def dragEnterEvent(self, event):
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls()
+        for url in urls:
+            if url.isLocalFile() and self._set_path(url.toLocalFile()):
+                if len(urls) > 1:
+                    self.message.setText(f"已选第一张可用图片：{self.path.name}")
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+
 class PreparePanel(QWidget):
     batch_frozen = Signal(object)
 
@@ -214,7 +319,6 @@ class PreparePanel(QWidget):
         self.source_dir = None
         self.catalog = []
         self._rows_by_id = {}
-        self._reference_positions = {}
         self._scan_lock = Lock()
         self._scan_progress = None
         self._scan_timer = QTimer(self)
@@ -239,6 +343,10 @@ class PreparePanel(QWidget):
         self._group_busy = False
         self._generated_index = None
         self._library_generation = 0
+        self._managing_groups = False
+        self._selected_group_ids = set()
+        self._shared_status = ""
+        self._frozen_draft = None
 
 
         layout = QVBoxLayout(self)
@@ -290,6 +398,13 @@ class PreparePanel(QWidget):
         self.presets_drawer.clicked.connect(self._open_presets_drawer)
         group_header.addWidget(self.presets_drawer)
         self.presets_drawer.hide()
+        self.manage_groups = QPushButton("管理任务组")
+        self.manage_groups.clicked.connect(self._toggle_group_management)
+        group_header.addWidget(self.manage_groups)
+        self.delete_groups = QPushButton("删除选中")
+        self.delete_groups.clicked.connect(self._delete_selected_groups)
+        self.delete_groups.hide()
+        group_header.addWidget(self.delete_groups)
         group_header.setContentsMargins(0, 6, 0, 0)
         left_layout.addLayout(group_header)
         left_layout.addWidget(self._line())
@@ -327,6 +442,9 @@ class PreparePanel(QWidget):
         edit_layout = QVBoxLayout(edit)
         edit_layout.setContentsMargins(0, 0, 0, 0)
         self.group_stack.addWidget(edit)
+        self.shared_reference = _ReferenceDropZone()
+        self.shared_reference.pathChanged.connect(self._shared_reference_changed)
+        edit_layout.addWidget(self.shared_reference)
         filters = QHBoxLayout()
         self.filename_filter = QLineEdit()
         self.filename_filter.setPlaceholderText("搜索文件名")
@@ -386,15 +504,10 @@ class PreparePanel(QWidget):
         generated_layout = QVBoxLayout(generated)
         generated_layout.setContentsMargins(0, 0, 0, 0)
         generated_form = QFormLayout()
-        self.reference = QComboBox()
-        self._reference_choices = _setup_choice(self.reference, "选择一张参考图")
-        self.reference.currentIndexChanged.connect(self._reference_changed)
-        self.reference_label = QLabel("共用参考图")
         self.group_count = QSpinBox()
         self.group_count.setRange(1, 10000)
         self.group_count.setValue(1)
         self.group_count.valueChanged.connect(self._generated_count_changed)
-        generated_form.addRow(self.reference_label, self.reference)
         generated_form.addRow("任务数量", self.group_count)
         generated_layout.addLayout(generated_form)
         self.generated_list = _GeneratedList()
@@ -529,6 +642,7 @@ class PreparePanel(QWidget):
         layout.addLayout(actions)
 
         self._add_group("edit")
+        self._initial_draft = self._draft_state()
         self._show_page(0)
         self._show_override(None)
 
@@ -664,10 +778,6 @@ class PreparePanel(QWidget):
         description.setMinimumWidth(216)
         titles.addWidget(description)
         bar.addLayout(titles)
-        thumbnail = QLabel()
-        thumbnail.setFixedSize(42, 31)
-        thumbnail.hide()
-        bar.addWidget(thumbnail)
         bar.addStretch(1)
         summary = QLabel()
         summary.setObjectName("prepareSummary")
@@ -676,6 +786,11 @@ class PreparePanel(QWidget):
         edit.setMinimumHeight(34)
         edit.clicked.connect(lambda: self._edit_group(group))
         bar.addWidget(edit)
+        selected = QCheckBox()
+        selected.setAccessibleName(f"选中任务组：{GROUP_LABELS[group['kind']]}")
+        selected.setVisible(self._managing_groups)
+        selected.toggled.connect(lambda checked, g=group: self._set_group_selected(g["id"], checked))
+        bar.insertWidget(0, selected)
         layout.addWidget(head)
         body = QWidget()
         body_layout = QVBoxLayout(body)
@@ -685,10 +800,13 @@ class PreparePanel(QWidget):
         layout.addWidget(body)
         self.card_layout.insertWidget(len(self.cards), frame)
         self.cards.append({"frame": frame, "head": head, "arrow": arrow, "number": number, "description": description,
-                           "summary": summary, "thumbnail": thumbnail, "body": body, "layout": body_layout,
-                           "visible": 3, "signature": None})
+                           "summary": summary, "body": body, "layout": body_layout,
+                           "visible": 3, "signature": None, "selected": selected, "edit": edit})
 
     def _toggle_card(self, group):
+        if self._managing_groups:
+            self._set_group_selected(group["id"], group["id"] not in self._selected_group_ids)
+            return
         if self._expanded_group == group["id"]:
             self._expanded_group = None
             self._update_actions()
@@ -703,7 +821,7 @@ class PreparePanel(QWidget):
         row = self.groups.index(group)
         if self.group_list.currentRow() != row:
             self.group_list.setCurrentRow(row)
-        if task_id is not None and group["kind"] == "edit":
+        if task_id is not None and group["kind"] in ("edit", "shared"):
             if task_id not in [entry.task_id for entry in self.filtered]:
                 self.group_filter.setCurrentIndex(0)
                 self.filename_filter.clear()
@@ -764,7 +882,7 @@ class PreparePanel(QWidget):
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(9)
         task_id, name, image_id, overridden = task
-        if group["kind"] == "edit":
+        if group["kind"] in ("edit", "shared"):
             selected = QCheckBox()
             selected.setObjectName("prepareTaskCheck")
             selected.setAccessibleName(f"保留任务：{name}")
@@ -823,22 +941,23 @@ class PreparePanel(QWidget):
         for index, (group, card) in enumerate(zip(self.groups, self.cards)):
             kind = group["kind"]
             per_task = self._group_image_count(group)
-            count = len(group["checks"]) if kind == "edit" else group["count"]
+            count = self._task_count(group)
             requests += count
             expected += count * per_task
-            shared = group["reference"] if kind == "shared" else None
+            shared = group["reference_path"]
             card["number"].setText(f"{index + 1:02d}")
-            card["description"].setText(descriptions.get(kind, f"每项共用「{Path(shared).stem}」" if shared
+            card["description"].setText(descriptions.get(kind, f"每项共用「{shared.name}」" if shared
                                                          else "尚未选择共用参考图"))
             card["description"].setToolTip(card["description"].text())
-            card["summary"].setText(f"<b>{count} 项</b> · 每项 {per_task} 张")
-            reference_index = self._reference_positions.get(shared, 0)
-            reference = self.catalog[reference_index - 1].task_id if reference_index else None
-            card["thumbnail"].setVisible(reference is not None)
-            if reference is not None:
-                thumb_ids.add(reference)
-                self._card_image(card["thumbnail"], reference)
-            expanded = self._expanded_group == group["id"]
+            prefix = "选中 " if kind == "shared" else ""
+            card["summary"].setText(f"<b>{prefix}{count} 项</b> · 每项 {per_task} 张")
+            card["arrow"].setVisible(not self._managing_groups)
+            card["edit"].setVisible(not self._managing_groups)
+            card["selected"].setVisible(self._managing_groups)
+            blocked = card["selected"].blockSignals(True)
+            card["selected"].setChecked(group["id"] in self._selected_group_ids)
+            card["selected"].blockSignals(blocked)
+            expanded = not self._managing_groups and self._expanded_group == group["id"]
             if card["frame"].property("expanded") != expanded:
                 for widget in (card["frame"], card["head"]):
                     widget.setProperty("expanded", expanded)
@@ -848,12 +967,12 @@ class PreparePanel(QWidget):
             card["body"].setVisible(expanded)
             if not expanded:
                 continue
-            if kind == "edit":
+            if kind in ("edit", "shared"):
                 body_rows = [(row.task_id, Path(row.filename).stem, row.task_id, row.task_id in group["overrides"])
                              for row in islice((row for row in self.catalog if row.task_id in group["checks"]),
                                                card["visible"])]
             else:
-                body_rows = [(i, f"{GROUP_LABELS[kind]} · {i + 1:03d}", reference, i in group["generated"])
+                body_rows = [(i, f"{GROUP_LABELS[kind]} · {i + 1:03d}", None, i in group["generated"])
                              for i in range(min(count, card["visible"]))]
             thumb_ids.update(row[2] for row in body_rows if row[2] is not None)
             signature = (tuple(body_rows), count, per_task, tuple(
@@ -878,7 +997,7 @@ class PreparePanel(QWidget):
             labels = QHBoxLayout(header)
             labels.setContentsMargins(40, 0, 0, 0)
             labels.setSpacing(9)
-            for title, width in (("参考图 / 任务名", None), ("单项提示词", 130), ("预计回图", 94)):
+            for title, width in (("原图 / 任务名", None), ("单项提示词", 130), ("预计回图", 94)):
                 label = QLabel(title)
                 label.setObjectName("muted")
                 if width:
@@ -902,7 +1021,9 @@ class PreparePanel(QWidget):
                 more_bar.addWidget(next_button)
                 more_bar.addStretch(1)
                 contents.addWidget(more)
-        self.group_stat.setText(f"{len(self.groups)} 组任务")
+        self.group_stat.setText(f"已选 {len(self._selected_group_ids)} / {len(self.groups)} 组"
+                                if self._managing_groups else f"{len(self.groups)} 组任务")
+        self.delete_groups.setEnabled(bool(self._selected_group_ids))
         self.request_stat.setText(f"<b>{requests}</b>  请求")
         self.image_stat.setText(f"<b>{expected}</b>  预计回图")
         self._load_card_images(thumb_ids)
@@ -961,15 +1082,11 @@ class PreparePanel(QWidget):
         self._card_pending.clear()
         self.source_dir, self.catalog = source, catalog
         self._rows_by_id = {row.task_id: row for row in catalog}
-        self._reference_positions = {row.filename: i for i, row in enumerate(catalog, 1)}
-        self.reference.blockSignals(True)
-        self._reference_choices.set_choices([(row.filename, row.filename) for row in catalog])
-        self.reference.setCurrentIndex(0)
-        self.reference.blockSignals(False)
         for group in self.groups:
             group["checks"].clear()
             group["overrides"].clear()
-            group["reference"] = None
+            if not _reference_is_valid(group["reference_path"]):
+                group["reference_path"] = None
         self.source_text.setText(str(source))
         self.open_library.setToolTip(str(source))
         self.group_filter.blockSignals(True)
@@ -987,10 +1104,11 @@ class PreparePanel(QWidget):
         self._select_group(self.group_list.currentRow(), keep_expansion=True)
         self._set_busy(False)
         self.status.setText(f"找到 {len(catalog)} 张图片" if catalog else "此目录顶层没有 PNG、JPEG 或 WebP 图片")
+        self._update_actions()
 
     def _add_group(self, kind):
         group = {"id": uuid4().hex[:12], "kind": kind, "checks": set(), "overrides": {},
-                 "generated": {}, "count": 1, "image_count": None, "reference": None}
+                 "generated": {}, "count": 1, "image_count": None, "reference_path": None}
         self.groups.append(group)
         self.group_list.addItem(GROUP_LABELS[kind])
         self._make_card(group)
@@ -1010,16 +1128,67 @@ class PreparePanel(QWidget):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
+        self._delete_groups({group["id"]})
+
+    def _toggle_group_management(self):
+        self._managing_groups = not self._managing_groups
+        self.manage_groups.setText("退出管理" if self._managing_groups else "管理任务组")
+        self.delete_groups.setVisible(self._managing_groups)
+        self.add_group.setVisible(not self._managing_groups)
+        self._selected_group_ids.clear()
+        self._update_actions()
+
+    def _set_group_selected(self, group_id, selected):
+        if not self._managing_groups or not any(g["id"] == group_id for g in self.groups):
+            return
+        if selected:
+            self._selected_group_ids.add(group_id)
+        else:
+            self._selected_group_ids.discard(group_id)
+        self._update_actions()
+
+    def _delete_selected_groups(self):
+        selected = self._selected_group_ids.copy()
+        if not selected:
+            return
+        if QMessageBox.question(self, "删除任务组", f"删除选中的 {len(selected)} 个草稿任务组？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self._delete_groups(selected)
+
+    def _delete_groups(self, ids):
+        old_row, active = self.group_list.currentRow(), self._group
         self.group_list.blockSignals(True)
-        self.groups.pop(row)
-        self.group_list.takeItem(row)
-        card = self.cards.pop(row)
-        card["frame"].deleteLater()
-        row = min(row, len(self.groups) - 1)
+        for index in range(len(self.groups) - 1, -1, -1):
+            if self.groups[index]["id"] not in ids:
+                continue
+            self.groups.pop(index)
+            self.group_list.takeItem(index)
+            frame = self.cards.pop(index)["frame"]
+            self.card_layout.removeWidget(frame)
+            frame.hide()
+            frame.deleteLater()
+        self._selected_group_ids.difference_update(ids)
+        if active in self.groups:
+            row = self.groups.index(active)
+        else:
+            row = min(old_row, len(self.groups) - 1)
+        keep_expansion = self._expanded_group not in ids
         self.group_list.setCurrentRow(row)
         self.group_list.blockSignals(False)
-        self._select_group(row)
-        self._update_cards()
+        self._select_group(row, keep_expansion=keep_expansion)
+        if not self.groups:
+            self.group_editor.accept()
+
+    def has_unfrozen_draft(self):
+        return self._draft_state() != (self._frozen_draft or self._initial_draft)
+
+    def _draft_state(self):
+        groups = tuple((group["id"], group["kind"], frozenset(group["checks"]), group["overrides"].copy(),
+                        group["generated"].copy(), group["count"], group["image_count"], group["reference_path"])
+                       for group in self.groups)
+        return self._preset_form(), self._extra_params.copy(), groups
 
     def _select_group(self, row, *, keep_expansion=False):
         self._group_busy = True
@@ -1029,18 +1198,26 @@ class PreparePanel(QWidget):
                 self._expanded_group = group["id"] if group else None
             self.group_stack.setEnabled(group is not None)
             self._refresh_images_per_task()
-            edit = group is None or group["kind"] == "edit"
+            edit = group is None or group["kind"] in ("edit", "shared")
+            shared = group is not None and group["kind"] == "shared"
             self.group_stack.setCurrentIndex(0 if edit else 1)
             self.edit_detail.setVisible(edit)
+            self.shared_reference.setVisible(shared)
+            self.shared_reference.blockSignals(True)
+            try:
+                self.shared_reference.clear()
+                if shared and group["reference_path"]:
+                    if not self.shared_reference.set_path(group["reference_path"]):
+                        group["reference_path"] = None
+            finally:
+                self.shared_reference.blockSignals(False)
             if edit:
                 self.checked = group["checks"] if group else set()
                 self.overrides = group["overrides"] if group else {}
                 self._show_page(self.page_index)
             else:
-                shared = group["kind"] == "shared"
-                self.reference.setVisible(shared)
-                self.reference_label.setVisible(shared)
-                self.reference.setCurrentIndex(self._reference_positions.get(group["reference"], 0) if shared else 0)
+                self.checked = set()
+                self.overrides = {}
                 self.group_count.setValue(group["count"])
                 self._refresh_generated()
         finally:
@@ -1058,13 +1235,17 @@ class PreparePanel(QWidget):
         selection.blockSignals(False)
         self._generated_selected(self.generated_list.currentRow())
 
-    def _reference_changed(self, *_):
-        if self._group and not self._group_busy:
-            self._group["reference"] = self.reference.currentData()
+    def _shared_reference_changed(self, path):
+        if self._group and self._group["kind"] == "shared" and not self._group_busy:
+            self._group["reference_path"] = path
             self._update_actions()
 
+    @staticmethod
+    def _task_count(group):
+        return group["count"] if group["kind"] == "text" else len(group["checks"])
+
     def _generated_count_changed(self, count):
-        if self._group and not self._group_busy:
+        if self._group and self._group["kind"] == "text" and not self._group_busy:
             self._group["count"] = count
             self._refresh_generated()
             self._update_actions()
@@ -1073,7 +1254,7 @@ class PreparePanel(QWidget):
         if group["image_count"] is not None:
             return group["image_count"]
         value = self._extra_params.get("n", self._extra_params.get("num_images", 1))
-        return value if group["kind"] == "edit" and type(value) is int and 1 <= value <= 10 else 1
+        return value if group["kind"] != "text" and type(value) is int and 1 <= value <= 10 else 1
 
     def _refresh_images_per_task(self):
         self.images_per_task.setEnabled(self._group is not None)
@@ -1094,7 +1275,7 @@ class PreparePanel(QWidget):
 
     def _generated_override_changed(self):
         row = self._generated_index
-        if self._group is None or row is None or row < 0:
+        if self._group is None or self._group["kind"] != "text" or row is None or row < 0:
             return
         value = self.generated_override.toPlainText().strip()
         overrides = self._group["generated"]
@@ -1266,20 +1447,35 @@ class PreparePanel(QWidget):
         total = 0
         valid = True
         default = bool(self._default_prompt().strip())
+        shared_status = ""
         for index, group in enumerate(self.groups):
             kind = group["kind"]
-            count = len(group["checks"]) if kind == "edit" else group["count"]
+            count = self._task_count(group)
             total += count
-            if kind == "edit":
+            if kind in ("edit", "shared"):
                 valid &= default or group["checks"].issubset(group["overrides"])
+                if kind == "shared":
+                    issue = "请勾选原图" if not count else ""
+                    if not _reference_is_valid(group["reference_path"]):
+                        issue = "请选择有效的共用参考图" if count else "请勾选原图并选择有效的共用参考图"
+                    if issue:
+                        valid = False
+                        if not shared_status:
+                            shared_status = f"任务组 {index + 1:02d}：{issue}"
             else:
-                valid &= (kind == "text" or bool(group["reference"])) and (
-                    default or all(i in group["generated"] for i in range(count)))
+                valid &= default or all(i in group["generated"] for i in range(count))
             self.group_list.item(index).setText(
                 f"{index + 1:02d}  {GROUP_LABELS[kind]}  ·  {count} 项"
                 f"  ·  每项 {self._group_image_count(group)} 张")
         self._update_cards()
         self.freeze.setEnabled(total > 0 and valid and not self._busy)
+        self.freeze.setToolTip(shared_status)
+        if not self._busy:
+            if shared_status:
+                self.status.setText(shared_status)
+            elif self._shared_status and self.status.text() == self._shared_status:
+                self.status.clear()
+            self._shared_status = shared_status
         self.save.setText("保存预设" if self._new_named else "保存修改")
         self.save.setEnabled((self._active_preset is not None or bool(self.preset_name.text().strip()))
                              and prompt_ready and not self._preset_busy)
@@ -1397,6 +1593,7 @@ class PreparePanel(QWidget):
         self.window.run_job(worker, done, failed)
 
     def _freeze(self):
+        self._update_actions()
         if not self.freeze.isEnabled():
             return
         source = self.source_dir
@@ -1408,7 +1605,9 @@ class PreparePanel(QWidget):
             kind = group["kind"]
             meta = {"group_kind": kind, "group_id": group["id"], "group_name": GROUP_LABELS[kind],
                     "params": {"n": self._group_image_count(group)}}
-            if kind == "edit":
+            if kind in ("edit", "shared"):
+                if kind == "shared":
+                    meta["reference_path"] = str(group["reference_path"])
                 for number, row in enumerate(self.catalog):
                     if row.task_id not in group["checks"]:
                         continue
@@ -1422,10 +1621,11 @@ class PreparePanel(QWidget):
                 for index in range(group["count"]):
                     task_id = f"task-{group['id']}-{index + 1}"
                     used.add(task_id.casefold())
-                    selected.append({"id": task_id, "path": group["reference"],
+                    selected.append({"id": task_id, "path": None,
                                      "name": f"{GROUP_LABELS[kind]} · {index + 1:03d}",
                                      "prompt": group["generated"].get(index, default), **meta})
         name = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
+        frozen_draft = self._draft_state()
         batch_dir = (self.window.workspace / "batches" / name).absolute()
         self._set_busy(True)
         self.status.setText(f"正在核对并冻结 {len(selected)} 项任务…")
@@ -1437,6 +1637,7 @@ class PreparePanel(QWidget):
             return batch_dir
 
         def done(path):
+            self._frozen_draft = frozen_draft
             self._set_busy(False)
             self.status.setText(f"已冻结 {len(selected)} 项任务：{path.name}")
             self.batch_frozen.emit(path)

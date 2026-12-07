@@ -62,9 +62,11 @@ def _task(candidate, item, model, background, run_params=None, *, inherit_fields
     params.update(model=model, prompt=item["prompt"])
     if kind == "text":
         return {"id": item["id"], "operation": "generate", "params": params, "files": []}
-    return {"id": item["id"], "operation": "edit", "params": params,
-            "files": [{"field": "image[]", "path": str(Path(candidate["source_dir"]) / item["path"]),
-                       "sha256": item["sha256"]}]}
+    files = [{"field": "image[]", "path": str(Path(candidate["source_dir"]) / item["path"]),
+              "sha256": item["sha256"]}]
+    if kind == "shared" and "reference_path" in item:
+        files.append({"field": "image[]", "path": item["reference_path"], "sha256": item["reference_sha256"]})
+    return {"id": item["id"], "operation": "edit", "params": params, "files": files}
 
 
 def _wire_values(task):
@@ -169,6 +171,8 @@ def preview_run(batch_dir, ids, endpoint, catalog, model, background, user_limit
         group = groups.setdefault(group_id, {"id": group_id, "kind": kind,
                                   "name": item.get("group_name", GROUP_LABELS[kind]),
                                   "request_count": 0, "expected_images": 0})
+        if kind == "shared" and "reference_path" in item:
+            group["reference_path"] = item["reference_path"]
         group["request_count"] += 1
         group["expected_images"] += count
     effective = {}
