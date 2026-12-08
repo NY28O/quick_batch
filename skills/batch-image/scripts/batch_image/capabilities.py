@@ -26,6 +26,7 @@ class Catalog:
     source: str = "gateway"
     route_alias: str | None = None
     route_config_identity: str | None = None
+    image_selection: tuple[str, str, str] | None = None
 
 
 def _json(body: bytes):
@@ -124,8 +125,8 @@ def load_codex_gateway_config() -> tuple[str, str]:
     return f"http://127.0.0.1:{port}{_CODEX_GATEWAY_PATH}", token
 
 
-def _codex_image_catalog(api_key: str, advertised: dict[str, dict]) -> tuple[dict[str, dict], str]:
-    """从 Codex++ 当前启用的供应商池读取生图候选；不把聊天目录当作生图目录。"""
+def _codex_image_catalog(api_key: str, advertised: dict[str, dict]):
+    """分别读取 Codex++ 明确配置的生图路由和普通候选。"""
     config, binding = _read_codex_gateway_config()
     providers = config.get("providers")
     excluded = binding.get("poolExclude", [])
@@ -135,27 +136,40 @@ def _codex_image_catalog(api_key: str, advertised: dict[str, dict]) -> tuple[dic
     if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), api_key.encode("utf-8")):
         raise ValueError("Codex++ 桌面配置与当前网关密钥不匹配，请刷新或重新应用网关模式")
 
-    models, active_providers = {}, []
+    image_models = config.get("imageModels")
+    configured = image_models.get("codex") if isinstance(image_models, dict) else None
+    route = configured.rsplit("/", 1) if isinstance(configured, str) else ()
+    models, active_providers, matches_route = {}, [], set()
     for entry in providers:
         if not isinstance(entry, dict) or entry.get("enabled") is not True:
             continue
         relay = entry.get("relay")
-        if not isinstance(relay, dict) or not relay.get("id") or relay["id"] in excluded:
+        relay_id = relay.get("id") if isinstance(relay, dict) else None
+        if not isinstance(relay_id, str) or not relay_id:
+            continue
+        entries = relay.get("modelList")
+        model_ids = [model for model in re.split(r"[\s,;]+", entries)
+                     if _CODEX_MODEL_ID.fullmatch(model)] if isinstance(entries, str) else []
+        # 明确选择的生图路由独立于普通候选池和模型命名规则。
+        if len(route) == 2 and route[0] == relay_id and route[1] in model_ids:
+            name = relay.get("name")
+            supplier = name.strip() if isinstance(name, str) and name.strip() else relay_id
+            matches_route.add((relay_id, supplier, route[1]))
+        if relay_id in excluded:
             continue
         active_providers.append({key: value for key, value in entry.items()
                                  if key not in {"modelPrices", "modelWindows", "modelsCheckedAtMs",
                                                 "upstreamGone", "upstreamNew"}})
-        entries = relay.get("modelList")
-        if not isinstance(entries, str):
-            continue
-        for model_id in re.split(r"[\s,;]+", entries):
-            if not _CODEX_MODEL_ID.fullmatch(model_id):
-                continue
+        for model_id in model_ids:
             row = advertised.get(model_id, {})
             matches = [_operation_match(row, name) for name in ("edit", "generate")]
             image_model = True in matches or (None in matches and _CODEX_IMAGE_FAMILY.match(model_id))
             if image_model:
                 models.setdefault(model_id, row or {"id": model_id})
+    selection = next(iter(matches_route)) if len(matches_route) == 1 else None
+    if selection:
+        model_id = selection[2]
+        models.setdefault(model_id, advertised.get(model_id) or {"id": model_id})
     # 仅保存由当前绑定密钥计算的指纹，不保存供应商地址、密钥或配置正文。
     route_config = {key: config[key] for key in ("appVersion", "autoModels", "groups", "keyPolicy", "modelSuffix")
                     if key in config}
@@ -165,7 +179,7 @@ def _codex_image_catalog(api_key: str, advertised: dict[str, dict]) -> tuple[dic
         identity = hmac.new(api_key.encode("utf-8"), canonical(route_config), hashlib.sha256).hexdigest()
     except (ValueError, RecursionError):
         raise ValueError("Codex++ 路由配置格式无效，请重新应用网关模式") from None
-    return models, f"codex-local:{identity}"
+    return models, f"codex-local:{identity}", selection
 
 
 class Gateway:
@@ -210,14 +224,15 @@ class Gateway:
             route_alias = self._configured_route_alias
         if not isinstance(config_identity, str) or not config_identity.strip():
             config_identity = self._configured_route_config_identity
+        image_selection = None
         if is_codex:
-            models, local_identity = _codex_image_catalog(self.api_key, models)
+            models, local_identity, image_selection = _codex_image_catalog(self.api_key, models)
             config_identity = config_identity or local_identity
         self.route_alias = route_alias
         self.route_config_identity = config_identity
         return Catalog(models=models, max_concurrency=limit,
                        source="codex_plus_plus" if is_codex else "gateway", route_alias=route_alias,
-                       route_config_identity=config_identity)
+                       route_config_identity=config_identity, image_selection=image_selection)
 
     def probe(self, task: dict) -> dict:
         if not isinstance(task, dict) or task.get("operation") not in ("generate", "edit"):

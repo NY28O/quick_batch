@@ -19,7 +19,7 @@ from .workbench import (
 )
 
 
-_REVIEWABLE = {"uncertain", "sending", "failed", "blocked"}
+REVIEWABLE_STATES = {"uncertain", "sending", "failed", "blocked"}
 _OUTPUT_NAME = re.compile(r"(?P<ordinal>[0-9]{3})\.(?P<ext>png|jpg|webp)\Z")
 _FORMAT = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP"}
 REVIEW_REASONS = {
@@ -232,11 +232,33 @@ def _local_outputs(batch, task, state, registered, completed):
 
 def _auto_retryable(batch, task, state, registered, valid, reason):
     # HTTP 429 本身不足以证明未开始生成。只信任网关明确的限流拒绝。
-    return (state["state"] == "uncertain" and state.get("reason") == "rate_limited"
-            and state.get("http_status") == 429 and state.get("rate_limit_explicit") is True
+    return (is_explicit_rate_limit(state)
             and not registered and not valid and reason == "incomplete_output"
             and not state.get("outputs") and not state.get("saved_images")
             and not _checked(batch.images / task["id"], missing_ok=True).exists())
+
+
+def safe_rate_limit_retryable(batch, task, state, *, registered=None):
+    """验证明确的未接单限流记录、本地回图和发送用的原始输入。"""
+    if not is_explicit_rate_limit(state):
+        return False
+    try:
+        if registered is None:
+            registered = _registry_by_task(batch.batch_dir, batch.run_id)
+        records = registered.get(task["id"], [])
+        _, valid, reason = _local_outputs(batch, task, state, records, None)
+        if not _auto_retryable(batch, task, state, records, valid, reason):
+            return False
+        candidate = load_candidate_snapshot(batch.batch_dir)
+        _verify(candidate, [task["id"]])
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def is_explicit_rate_limit(state):
+    return (state["state"] == "uncertain" and state.get("reason") == "rate_limited"
+            and state.get("http_status") == 429 and state.get("rate_limit_explicit") is True)
 
 
 def _review_reason(state, reason, retryable):
@@ -266,13 +288,12 @@ def review_uncertain(batch_dir, run_id, selected_ids=None):
         chosen = list(tasks) if selected_ids is None else _chosen(selected_ids, tasks)
         registered = _registry_by_task(batch_dir, run_id)
         completed = _completed_response_records(batch.folder)
-        superseded = {task_id for child in _initialized_runs(batch_dir, run_id)
-                      if _retry_parent(child) == run_id for task_id in child["selected_ids"]}
+        superseded = retry_taken_by_children(batch_dir, run_id)
         rows = []
         for task_id in chosen:
             task = tasks[task_id]
             state = _state(batch, task)
-            if state["state"] not in _REVIEWABLE or task_id in superseded:
+            if state["state"] not in REVIEWABLE_STATES or task_id in superseded:
                 continue
             task_records = registered.get(task_id, [])
             expected, valid, reason = _local_outputs(batch, task, state, task_records, completed.get(task_id))
@@ -342,6 +363,11 @@ def _initialized_runs(batch_dir, source_run_id):
             raise ValueError(f"无法核对重跑运行历史：{folder.name[:8]}") from exc
 
 
+def retry_taken_by_children(batch_dir, run_id):
+    return {task_id for child in _initialized_runs(batch_dir, run_id)
+            if _retry_parent(child) == run_id for task_id in child["selected_ids"]}
+
+
 def _validate_source_retry(batch_dir, source_run_id, selected_ids, endpoint, *, auto_retry=False):
     batch, run, candidate, tasks = _context(batch_dir, source_run_id)
     selected = _chosen(selected_ids, tasks)
@@ -358,7 +384,7 @@ def _validate_source_retry(batch_dir, source_run_id, selected_ids, endpoint, *, 
     for task_id in selected:
         item = tasks[task_id]
         state = _state(batch, item)
-        if state["state"] not in _REVIEWABLE:
+        if state["state"] not in REVIEWABLE_STATES:
             raise ValueError(f"{task_id} 不再是待核查任务")
         task_records = registered.get(task_id, [])
         _, valid, reason = _local_outputs(batch, item, state, task_records, completed.get(task_id))
@@ -412,11 +438,12 @@ def validate_retry_launch(batch_dir, source_run_id, preview, *, auto_retry=False
     return run.get("wire_by_id")
 
 
-def execute_uncertain_retry(batch_dir, preview, gateway, *, stop_event=None, on_event=None, auto_retry=False):
+def execute_uncertain_retry(batch_dir, preview, gateway, *, stop_event=None, on_event=None, auto_retry=False,
+                            retry_inbox=None):
     """提交已确认的重跑。原运行、原状态和原请求记录保持不变。"""
     source_run_id = preview.get("source_run_id")
     if not isinstance(source_run_id, str):
         raise ValueError("缺少来源运行")
     confirmed = {key: value for key, value in preview.items() if key not in {"source_run_id", "retry_warning"}}
     return execute_run(batch_dir, confirmed, gateway, stop_event=stop_event, on_event=on_event,
-                       source_run_id=source_run_id, auto_retry=auto_retry)
+                       source_run_id=source_run_id, auto_retry=auto_retry, retry_inbox=retry_inbox)

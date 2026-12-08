@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from contextlib import contextmanager
 from datetime import datetime
 import os
 import re
@@ -23,16 +24,46 @@ _RUNTIME_KEYS = {
 }
 _LOCAL_KINDS = ("raw", "restore", "compare", "exports")
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
+_BATCH_NAME = re.compile(r"(\d{8}-\d{6})-[0-9a-f]{8}")
+_BATCH_TIME = "%Y-%m-%d %H:%M:%S"
+_BATCH_FILES = {
+    "candidate.json", "first-send.json", "detection-report.json", "resources.json", ".lock",
+}
+_BATCH_DIRS = {"runs", "export-receipts", "probes"}
+_RUN_FILES = {
+    "run.json", "snapshot.json",
+    "timing-events.jsonl", "timing.json", "performance.json", "scheduler.json",
+    "cooldown.json", "restore-report.json",
+}
+_RUN_OUTPUT_DIRS = {"raw", "restore", "compare"}
+_RAW_FILE = re.compile(r"\d{3}\.(?:png|jpg|jpeg|webp)")
+_RESTORE_FILE = re.compile(r"(?:\d{3}|缺项)(?:-深色)?(?:__\d+)?\.png")
+_PROBE_FILE = re.compile(r"[0-9a-f]{64}\.json")
+_RECEIPT_FILE = re.compile(r"[0-9a-f]{32}\.json")
 GROUP_LABELS = {"edit": "逐张改图", "shared": "共用一张参考图", "text": "纯文生图"}
 _REFERENCE_FIELDS = ("reference_path", "reference_sha256", "reference_size")
 _registry_guard = threading.Lock()
 
 
+def _batch_lock_path(folder: Path) -> Path:
+    # 将锁放在批次外：Windows 不能移动内部仍有锁文件打开的目录。
+    return _checked(folder.parent / f".{folder.name}.lock", missing_ok=True)
+
+
+@contextmanager
 def batch_operation(batch_dir: Path):
     """桌面提交、恢复、导出与清理使用同一个批次锁。"""
     folder = _checked(batch_dir)
     _checked(folder / ".lock", missing_ok=True)
-    return batch_lock(folder)
+    if folder.parent.name == "batches" and _BATCH_NAME.fullmatch(folder.name):
+        with batch_lock(folder, lock_path=_batch_lock_path(folder)):
+            # 兼容仍根据目录内锁运行的旧版工作台。
+            _checked(folder)
+            with batch_lock(folder):
+                yield
+    else:
+        with batch_lock(folder):
+            yield
 
 
 def list_workbench_batches(workspace: Path) -> list[tuple[Path, dict]]:
@@ -102,12 +133,124 @@ def record_first_batch_send(batch_dir):
 def list_batch_choices(workspace):
     choices = []
     for path, candidate in list_workbench_batches(workspace):
-        group = candidate.get("preset", {}).get("name") or "未命名模板"
-        first = first_batch_send(path)
-        label = f"{group} · {first[1] if first else '未正式发送'}"
-        choices.append((group.casefold(), -(first[0] if first else path.stat().st_mtime), path.name,
+        preset = candidate.get("preset")
+        group = (preset.get("name") if isinstance(preset, dict) else None) or "未命名模板"
+        if not isinstance(group, str):
+            group = "未命名模板"
+        created = _creation_time(path, candidate)
+        label = f"{group} · {created.strftime(_BATCH_TIME) if created else '创建时间未知'}"
+        sort_time = (created - datetime.min).total_seconds() if created else -1
+        choices.append((group.casefold(), -sort_time, path.name,
                         (path, candidate, label, group)))
     return [row[3] for row in sorted(choices, key=lambda row: row[:3])]
+
+
+def _creation_time(path, candidate):
+    try:
+        return datetime.strptime(candidate.get("created_local"), _BATCH_TIME)
+    except (TypeError, ValueError):
+        pass
+    match = _BATCH_NAME.fullmatch(path.name)
+    if match:
+        try:
+            return datetime.strptime(match[1], "%Y%m%d-%H%M%S")
+        except ValueError:
+            pass
+    try:
+        info = _checked(path / "candidate.json").stat()
+        return datetime.fromtimestamp(getattr(info, "st_birthtime", info.st_mtime))
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _batch_tree_entry(child, is_dir, allowed):
+    mode = _checked(child).lstat().st_mode
+    if not ((stat.S_ISDIR(mode) if is_dir else stat.S_ISREG(mode)) and allowed):
+        raise ValueError(f"批次包含未知{'目录' if stat.S_ISDIR(mode) else '文件'}：{child.name}")
+
+
+def _validate_recyclable_run(folder, run_dir):
+    _batch_tree_entry(run_dir, True, _RUN_ID.fullmatch(run_dir.name))
+    run = load_run_snapshot(folder, run_dir.name)
+    task_ids = run.get("selected_ids")
+    if not isinstance(task_ids, list) or not all(isinstance(key, str) and TASK_ID.fullmatch(key) for key in task_ids):
+        raise ValueError(f"批次运行任务记录无效：{run_dir.name}")
+    tasks = set(task_ids)
+    for child in run_dir.iterdir():
+        if child.name == "requests":
+            _batch_tree_entry(child, True, True)
+            for request in child.iterdir():
+                _batch_tree_entry(request, False, request.suffix == ".json" and request.stem in tasks)
+        elif child.name in _RUN_OUTPUT_DIRS:
+            _batch_tree_entry(child, True, True)
+            pattern = _RAW_FILE if child.name == "raw" else _RESTORE_FILE
+            for output in child.iterdir():
+                _batch_tree_entry(output, True, output.name in tasks)
+                for item in output.iterdir():
+                    _batch_tree_entry(item, False, pattern.fullmatch(item.name))
+        else:
+            _batch_tree_entry(child, False, child.name in _RUN_FILES)
+
+
+def _validate_recyclable_tree(folder):
+    for child in folder.iterdir():
+        if child.name in _BATCH_DIRS:
+            _batch_tree_entry(child, True, True)
+            if child.name == "runs":
+                for run_dir in child.iterdir():
+                    _validate_recyclable_run(folder, run_dir)
+            else:
+                pattern = _PROBE_FILE if child.name == "probes" else _RECEIPT_FILE
+                for entry in child.iterdir():
+                    _batch_tree_entry(entry, False, pattern.fullmatch(entry.name))
+        else:
+            _batch_tree_entry(child, False, child.name in _BATCH_FILES)
+
+
+def recycle_workbench_batch(workspace: Path, batch: Path, move_to_trash) -> None:
+    """只将本工作区创建的完整批次交给系统回收站。"""
+    root = _checked(Path(workspace) / "batches")
+    if ".." in Path(batch).parts:
+        raise ValueError("批次路径不能包含上级导航")
+    folder = _checked(batch)
+    if folder.parent != root or not _BATCH_NAME.fullmatch(folder.name):
+        raise ValueError("只能删除工作台批次目录")
+
+    def validate():
+        load_candidate_snapshot(folder)
+        for sibling in root.iterdir():
+            if not (_BATCH_NAME.fullmatch(sibling.name) or (sibling / "candidate.json").is_file()):
+                continue
+            try:
+                candidate = load_candidate_snapshot(sibling)
+            except (OSError, ValueError, TypeError) as exc:
+                raise ValueError(f"无法核对批次的原图或参考图位置：{sibling.name}") from exc
+            paths = (candidate["source_dir"], *(row.get("reference_path") for row in candidate["selected"]))
+            for path in paths:
+                if not path:
+                    continue
+                protected = Path(os.path.abspath(path))
+                if protected.is_relative_to(folder) or folder.is_relative_to(protected):
+                    raise ValueError("批次目录与原图库或共用参考图重叠，无法删除")
+        _validate_recyclable_tree(folder)
+
+    def recycle(identity):
+        current = _checked(folder).stat()
+        if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+            raise ValueError("批次目录已被替换，请刷新后重试")
+        if not move_to_trash(folder) or folder.exists():
+            raise OSError("无法将批次移入系统回收站")
+
+    with batch_lock(folder, lock_path=_batch_lock_path(folder)):
+        identity = _checked(folder).stat()
+        _checked(folder / ".lock", missing_ok=True)
+        with batch_lock(folder):
+            validate()
+            if os.name != "nt":
+                recycle(identity)
+                return
+        # Windows 拒绝回收仍打开锁文件的目录；关闭后立即从原路径回收。
+        recycle(identity)
 
 
 def previously_submitted_ids(batch_dir, *, resume_run_id=None):
@@ -335,6 +478,7 @@ def create_candidate_snapshot(source_dir: Path | None, selected: list[dict], pre
             row.update(group_id=group_id, group_kind=kind, group_name=group_name, name=name)
         rows.append(row)
     result = {"schema": 1, "source_dir": str(source_dir) if source_dir else None,
+              "created_local": datetime.now().strftime(_BATCH_TIME),
               "selected": rows, "preset": frozen_preset}
     _write(batch_dir / "candidate.json", result)
     return result

@@ -242,8 +242,9 @@ class MixedBatchTest(unittest.TestCase):
                                   ("/v1/images/edits", 3): 1, ("/v1/images/generations", 1): 80,
                                   ("/v1/images/generations", 4): 1})
                 self.assertEqual(sum(b"only this task" in body for _, _, body in seen), 1)
-                from batch_image.workbench import list_batch_choices
-                self.assertRegex(list_batch_choices(root)[0][2], r"^家具 · \d{4}-\d\d-\d\d$")
+                from batch_image.workbench import first_batch_send, list_batch_choices
+                self.assertIsNotNone(first_batch_send(batch))
+                self.assertEqual(list_batch_choices(root)[0][2], f"家具 · {candidate['created_local']}")
                 with self.assertRaisesRegex(ValueError, "已经提交"):
                     execute_run(batch, preview, gateway)
                 self.assertEqual(len(seen), 163)

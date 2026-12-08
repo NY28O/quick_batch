@@ -340,14 +340,30 @@ def _open_plain(path):
     return stream
 
 
-def _publish(parent, base_id, source, stream, *, exact_name=None):
+def _restore_name(stem, suffix, used):
+    name = f"{stem}{suffix}"
+    index = 2
+    while name.casefold() in used:
+        name = f"{stem}__{index:02d}{suffix}"
+        index += 1
+    used.add(name.casefold())
+    return name
+
+
+def _publish(parent, base_id, source, stream, *, exact_name=None, restore_stem=None):
     if not parent.exists():
         _checked(parent, missing_ok=True)
         parent.mkdir(parents=True, exist_ok=True)
     parent_id = _directory_id(parent)
     names = {entry.name.casefold() for entry in parent.iterdir()}
     while True:
-        path = parent / (exact_name or reserve_name(base_id, source, names))
+        if exact_name:
+            name = exact_name
+        elif restore_stem is not None:
+            name = _restore_name(restore_stem, source.suffix, names)
+        else:
+            name = reserve_name(base_id, source, names)
+        path = parent / name
         if _directory_id(parent) != parent_id:
             raise ValueError("导出目录发生变化")
         try:
@@ -378,11 +394,11 @@ def _publish(parent, base_id, source, stream, *, exact_name=None):
     return path, parent_id, published, digest
 
 
-def _copy_one(batch, row, target, source_path, stream, *, thumbnail=False, gallery_name=None):
+def _copy_one(batch, row, target, source_path, stream, *, thumbnail=False, gallery_name=None, restore_stem=None):
     parent = target / "thumbnails" if thumbnail else target
     name_source = source_path.with_suffix(".png") if thumbnail else source_path
     path, parent_id, identity, digest = _publish(
-        parent, row["source"]["task_id"], name_source, stream, exact_name=gallery_name,
+        parent, row["source"]["task_id"], name_source, stream, exact_name=gallery_name, restore_stem=restore_stem,
     )
     result = {
         "id": uuid.uuid4().hex, "batch": str(batch), "kind": "exports", "external": True,
@@ -503,7 +519,7 @@ def export_legacy_with_registration(workspace: Path, batches, target: Path, writ
         return report
 
 
-def _copy_thumbnail(workspace, batch, row, target, source_path, copied, batches):
+def _copy_thumbnail(workspace, batch, row, target, source_path, copied, batches, *, restore_stem=None):
     from PIL import Image
 
     with _open_plain(Path(copied["path"])) as stream, Image.open(stream) as source:
@@ -521,7 +537,8 @@ def _copy_thumbnail(workspace, batch, row, target, source_path, copied, batches)
             else:
                 created = _directory_id(parent)
             try:
-                exported = _copy_one(batch, row, target, source_path, payload, thumbnail=True)
+                exported = _copy_one(batch, row, target, source_path, payload, thumbnail=True,
+                                     restore_stem=restore_stem)
             except Exception:
                 if created is not None:
                     try:
@@ -560,6 +577,8 @@ def copy_artifacts(workspace: Path, selections, target: Path, thumbnails=False) 
                     report["skipped"].extend(_skip(row, "candidate_unavailable") for row in rows)
                     continue
                 current, _ = _index({batch: current_batches[batch]}) if batch in current_batches else ({}, [])
+                originals = {task["id"]: task.get("path")
+                             for task in current_batches.get(batch, {}).get("selected", ())}
                 for row in rows:
                     if row["kind"] not in ("raw", "restore"):
                         report["skipped"].append(_skip(row, "unsupported_kind"))
@@ -571,8 +590,13 @@ def copy_artifacts(workspace: Path, selections, target: Path, thumbnails=False) 
                         target = _target(workspace, target, current_batches)
                         path = _path(workspace, row, current_batches, for_copy=True)
                         export_row = {**row, "export_id": export_id}
+                        restore_stem = None
+                        if row["kind"] == "restore":
+                            original = originals.get(row["source"]["task_id"])
+                            if original:
+                                restore_stem = _relative(original).stem
                         with _open_plain(path) as stream:
-                            copied = _copy_one(batch, export_row, target, path, stream)
+                            copied = _copy_one(batch, export_row, target, path, stream, restore_stem=restore_stem)
                         report["files"].append(copied)
                         report["copied_images"] += 1
                         card = {"id": row["source"]["task_id"], "file": copied["export_name"], "state": "done"}
@@ -592,6 +616,7 @@ def copy_artifacts(workspace: Path, selections, target: Path, thumbnails=False) 
                         try:
                             thumbnail = _copy_thumbnail(
                                 workspace, batch, export_row, target, path, copied, current_batches,
+                                restore_stem=Path(copied["export_name"]).stem if restore_stem is not None else None,
                             )
                             report["files"].append(thumbnail)
                             card["thumbnail"] = "thumbnails/" + thumbnail["export_name"]

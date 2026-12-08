@@ -22,7 +22,7 @@ from . import provider
 from .manifest import MAX_CONCURRENCY, canonical, read_json, read_source, sha, valid_int
 from .timing import TimingLog
 
-VALID_STATES = {"pending", "sending", "done", "failed", "uncertain", "blocked"}
+VALID_STATES = {"pending", "retry_pending", "sending", "done", "failed", "uncertain", "blocked"}
 SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 EXPLICIT_RATE_LIMIT_CODES = {
     "rate_limit_exceeded", "rate_limited", "too_many_requests", "request_rate_limit_exceeded",
@@ -64,9 +64,9 @@ def write_json(path, value):
 
 
 @contextmanager
-def batch_lock(batch):
+def batch_lock(batch, *, lock_path=None):
     # 锁由操作系统随进程退出释放。不要删除锁文件。
-    with (batch / ".lock").open("a+b") as stream:
+    with (lock_path if lock_path is not None else batch / ".lock").open("a+b") as stream:
         stream.seek(0)
         try:
             if os.name == "nt":
@@ -170,7 +170,7 @@ def make_request(task):
 
 
 def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None,
-           on_parameter_halt=None, timing=None, attempt=None):
+           on_parameter_halt=None, timing=None, attempt=None, before_send=None):
     if timing is not None:
         timing.request(attempt, "preparing")
     try:
@@ -180,6 +180,8 @@ def submit(batch, task, endpoint, api_key, *, can_send=None, on_halt=None,
 
     if can_send is not None and not can_send():
         return "pending", {}, None
+    if before_send is not None:
+        before_send()
     if timing is not None:
         timing.request(attempt, "http_started")
     started = time.perf_counter()
@@ -447,7 +449,8 @@ def _load_adaptive_policy(batch, plan, gateway_cap):
 
 
 def _adaptive_report(batch, rows, policy):
-    result = {"batch_dir": str(batch.folder), "requests": list(rows),
+    rows = list(rows)
+    result = {"batch_dir": str(batch.folder), "requests": rows,
               "counts": dict(Counter(row["state"] for row in rows)),
               "next_concurrency": policy.current, "scheduler": policy.snapshot()}
     remaining = policy.not_before - time.time()
@@ -581,8 +584,16 @@ def _fixed_schedule(batch, plan, api_key):
     return batch.status(plan)
 
 
+def retry_queue_details(row, order=None):
+    details = {key: value for key, value in row.items() if key not in
+               ("id", "state", "updated_at", "retry_order", "retry_eligible")}
+    if order is not None:
+        details.update(retry_order=order, retry_count=row.get("retry_count", 0))
+    return details
+
+
 def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, gateway_cap=None,
-                       resume_concurrency=None):
+                       resume_concurrency=None, retry_inbox=None):
     stop_event = stop_event or Event()
     endpoint = provider.validate_endpoint(plan["endpoint"])
     key = _gateway_key(endpoint)
@@ -593,19 +604,41 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
         _active_gateways.add(key)
     try:
         policy = _load_adaptive_policy(batch, plan, gateway_cap)
-        pending, rows = deque(), {}
-        for task in plan["requests"]:
-            state = batch.get(task)["state"]
+        if workbench:
+            from .uncertain_review import is_explicit_rate_limit, retry_taken_by_children, safe_rate_limit_retryable
+        elif retry_inbox is not None:
+            raise ValueError("只有桌面批次支持回到当前重试队列")
+        pending, rows, retry_pending = deque(), {}, []
+        tasks = {task["id"]: task for task in plan["requests"]}
+        for task_id, task in tasks.items():
+            previous = batch.get(task)
+            state = previous["state"]
             if state == "sending":
-                batch.set(task, "uncertain", reason="previous_process_interrupted")
+                details = {"retry_count": previous["retry_count"]} if "retry_count" in previous else {}
+                batch.set(task, "uncertain", reason="previous_process_interrupted", **details)
+                previous = batch.get(task)
             elif state in ("pending", "blocked"):
                 pending.append(task)
-            rows[task["id"]] = batch.get(task)
+            elif state == "retry_pending" and workbench:
+                retry_pending.append((previous["retry_order"], task_id))
+            rows[task_id] = previous
+        pending.extend(tasks[task_id] for _, task_id in sorted(retry_pending))
+        retry_order = max((order for order, _ in retry_pending), default=0)
+        taken = set()
+        if workbench and (retry_inbox is not None or retry_pending or any(map(is_explicit_rate_limit, rows.values()))):
+            try:
+                taken = retry_taken_by_children(batch.batch_dir, batch.run_id)
+            except (OSError, ValueError):
+                taken = set(tasks)
+        retry_candidates = {task_id: None for task_id, row in rows.items()
+                            if retry_inbox is not None and task_id not in taken and is_explicit_rate_limit(row)}
+        auto, max_retries = False, 3
         counts = Counter(row["state"] for row in rows.values())
         parameter_halt = _ParameterHalt((task, rows[task["id"]]) for task in plan["requests"])
         active, samples = {}, []
         halted = Event()
         escalated_in_round = False
+        reported_cooldown = False
         used_cap = policy.current
         trace = None
         last_recorded_concurrency = policy.current
@@ -621,7 +654,16 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
             counts[state] += 1
             return rows[task_id]
 
-        def publish(kind, *, row=None, persist=False):
+        def retry_safe(task_id, row):
+            return (workbench and task_id not in taken
+                    and safe_rate_limit_retryable(batch, tasks[task_id], row))
+
+        def public_row(row):
+            if workbench and is_explicit_rate_limit(row):
+                return {**row, "retry_eligible": retry_safe(row["id"], row)}
+            return dict(row)
+
+        def publish(kind, *, row=None, persist=False, message=None):
             nonlocal last_recorded_concurrency
             snapshot = policy.snapshot()
             if persist:
@@ -637,10 +679,46 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     snapshot = {**snapshot, "state": "pausing"}
                 event = {"type": kind, "scheduler": snapshot, "counts": dict(+counts)}
                 if row is not None:
-                    event.update(task=row["id"], state=dict(row))
+                    event.update(task=row["id"], state=public_row(row))
+                if message is not None:
+                    event["message"] = message
                 on_event(event)
 
-        if not stop_event.is_set() and pending:
+        def queue_retry(task_id):
+            nonlocal retry_order
+            if task_id not in tasks:
+                return False
+            row = rows[task_id]
+            if row["state"] == "retry_pending":
+                return True
+            if row.get("retry_count", 0) >= max_retries or not retry_safe(task_id, row):
+                return False
+            retry_order += 1
+            pending.append(tasks[task_id])
+            row = set_state(tasks[task_id], "retry_pending", **retry_queue_details(row, retry_order))
+            retry_candidates.pop(task_id, None)
+            publish("retry_queued", row=row)
+            return True
+
+        def read_retries(*, close=False, close_if_idle=False):
+            nonlocal auto, max_retries
+            if retry_inbox is None:
+                return True
+            auto, max_retries, commands, closed = retry_inbox._read(
+                close=close, close_if_idle=(auto, max_retries) if close_if_idle else None,
+            )
+            for command in commands:
+                for task_id in dict.fromkeys(command):
+                    if not queue_retry(task_id):
+                        publish("retry_rejected", message=f"{task_id} 不符合安全重试条件或已达重试次数上限")
+            if auto:
+                for task_id, checked_limit in tuple(retry_candidates.items()):
+                    if checked_limit != max_retries:
+                        retry_candidates[task_id] = max_retries
+                        queue_retry(task_id)
+            return closed
+
+        if not stop_event.is_set() and (pending or retry_inbox is not None):
             if resume_concurrency is not None:
                 target = min(resume_concurrency, policy.limit)
                 if target != policy.current:
@@ -648,9 +726,11 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     policy.uncertain()
             policy.resume_manual()
             shared_deadline = gateway_cooldown_deadline(endpoint) if workbench else 0
-            if shared_deadline > max(time.time(), policy.not_before):
-                policy.not_before = shared_deadline
+            if max(shared_deadline, policy.not_before) > time.time() and policy.state != "cooldown":
+                policy.not_before = max(shared_deadline, policy.not_before)
                 policy.state, policy.reason = "cooldown", "rate_limit"
+            elif shared_deadline > policy.not_before and policy.state == "cooldown":
+                policy.not_before = shared_deadline
             elif policy.state != "cooldown":
                 policy.state, policy.reason = "running", None
         started = time.perf_counter()
@@ -662,28 +742,36 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
         publish("started", persist=True)
         with ThreadPoolExecutor(max_workers=policy.limit) as pool:
             while True:
+                read_retries()
                 if stop_event.is_set() and policy.reason != "manual":
                     policy.pause_manual()
                     publish("pausing" if active else "paused", persist=True)
                 if not active:
                     if policy.state == "paused":
+                        read_retries(close=True)
                         break
                     if not pending:
-                        policy.state, policy.reason = (
-                            ("paused", PARAMETER_REJECTED) if parameter_halt.held else ("finished", None))
-                        # 即使此运行没有待发项，同一网关的下一次重跑仍须等待。
-                        break
+                        closed = read_retries(close_if_idle=True)
+                        if not pending:
+                            if not closed:
+                                continue
+                            policy.state, policy.reason = (
+                                ("paused", PARAMETER_REJECTED) if parameter_halt.held else ("finished", None))
+                            # 即使此运行没有待发项，同一网关的下一次重跑仍须等待。
+                            break
                     if policy.state == "cooldown":
-                        publish("cooldown", persist=True)
-                        while not stop_event.is_set():
-                            remaining = policy.not_before - time.time()
-                            if remaining <= 0:
-                                break
-                            stop_event.wait(min(remaining, 5))
+                        if not reported_cooldown:
+                            publish("cooldown", persist=True)
+                            reported_cooldown = True
+                        remaining = policy.not_before - time.time()
+                        if remaining > 0:
+                            stop_event.wait(min(remaining, 0.1 if retry_inbox is not None else 5))
                             trace.heartbeat(concurrency=policy.current)
+                            continue
                         if stop_event.is_set():
                             continue
                         policy.clear_pause()
+                        reported_cooldown = False
                         escalated_in_round = False
                         halted.clear()
                         publish("resumed", persist=True)
@@ -693,12 +781,30 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                     task, signature = parameter_halt.next_task(pending)
                     if task is None:
                         break
-                    row = set_state(task, "sending")
+                    previous = rows[task["id"]]
+                    retry = previous["state"] == "retry_pending"
+                    retry_count = previous.get("retry_count", 0)
+                    if retry:
+                        original = {**previous, "state": "uncertain"}
+                        # 次数上限在入队时检查；续跑只复核这一已批准尝试的安全性。
+                        if not retry_safe(task["id"], original):
+                            row = set_state(task, "uncertain", **retry_queue_details(original))
+                            publish("retry_rejected", row=row, message=f"{task['id']} 不再符合安全重试条件")
+                            continue
+                    details = {"retry_count": retry_count} if "retry_count" in previous else {}
+                    row = set_state(task, "sending", **details)
+
+                    def count_retry(task=task, retry_count=retry_count):
+                        batch.set(task, "sending", retry_count=retry_count + 1)
+
                     attempt = trace.dispatch(task["id"], policy.current, len(active) + 1)
-                    active[pool.submit(submit, batch, task, endpoint, api_key,
-                                       can_send=lambda sig=signature: can_send() and parameter_halt.allows(sig),
-                                       on_halt=halted.set, on_parameter_halt=parameter_halt.reject,
-                                       timing=trace, attempt=attempt)] = (task, attempt)
+                    future = pool.submit(
+                        submit, batch, task, endpoint, api_key,
+                        can_send=lambda sig=signature: can_send() and parameter_halt.allows(sig),
+                        on_halt=halted.set, on_parameter_halt=parameter_halt.reject,
+                        timing=trace, attempt=attempt, before_send=count_retry if retry else None,
+                    )
+                    active[future] = (task, attempt, previous if retry else None)
                     used_cap = max(used_cap, policy.current)
                     publish("submitted", row=row)
                 if not active:
@@ -707,17 +813,26 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                 trace.heartbeat(concurrency=policy.current)
                 # 以请求完成顺序判断连续成功或异常，而非 future 集合的迭代顺序。
                 results = [(*active.pop(future), *future.result()) for future in completed]
-                results.sort(key=lambda result: result[3].get("_timing", (0, 0, 0))[2])
-                for task, attempt, state, details, halt in results:
+                results.sort(key=lambda result: result[4].get("_timing", (0, 0, 0))[2])
+                for task, attempt, retry, state, details, halt in results:
                     timing = details.pop("_timing", None)
+                    if retry is not None:
+                        if state == "pending":
+                            state, details = "retry_pending", retry_queue_details(retry, retry["retry_order"])
+                        elif state == "blocked":
+                            state, details = "uncertain", retry_queue_details(retry)
+                        else:
+                            details["retry_count"] = retry.get("retry_count", 0) + (timing is not None)
                     if timing is not None:
                         details["elapsed_seconds"] = round(timing[2] - timing[0], 3)
                         samples.append((timing, state, details))
-                    row = set_state(task, state, **details)
-                    trace.result(attempt, state, details)
                     kind = "completed"
                     if state == "pending":
                         pending.appendleft(task)
+                    elif state == "retry_pending":
+                        index = next((i for i, item in enumerate(pending)
+                                      if rows[item["id"]].get("retry_order", 0) > details["retry_order"]), len(pending))
+                        pending.insert(index, task)
                     elif halt and halt[0] == "rate_limit":
                         manual = policy.reason == "manual" or stop_event.is_set()
                         auth = policy.reason == "auth"
@@ -732,6 +847,7 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                         elif auth:
                             policy.state, policy.reason = "paused", "auth"
                         kind = "rate_limited"
+                        write_json(batch.adaptive_policy, policy.snapshot())
                     elif halt and halt[0] == "auth":
                         policy.uncertain()
                         if policy.reason != "manual":
@@ -753,6 +869,10 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
                             policy.uncertain()
                     if stop_event.is_set():
                         policy.pause_manual()
+                    row = set_state(task, state, **details)
+                    trace.result(attempt, state, details)
+                    if retry_inbox is not None and is_explicit_rate_limit(row):
+                        retry_candidates[row["id"]] = None
                     publish(kind, row=row, persist=True)
         if samples:
             summary = performance_summary(samples, configured=plan["concurrency"], cap=used_cap,
@@ -760,18 +880,19 @@ def _adaptive_schedule(batch, plan, api_key, *, stop_event=None, on_event=None, 
             write_json(batch.performance, summary)
         publish(policy.state, persist=True)
         trace.finish(policy.state, concurrency=policy.current, reason=policy.reason, not_before=policy.not_before)
-        return _adaptive_report(batch, rows.values(), policy)
+        return _adaptive_report(batch, (public_row(row) for row in rows.values()), policy)
     finally:
         with _gateway_guard:
             _active_gateways.discard(key)
 
 
 def schedule(batch, plan, api_key, *, adaptive=False, stop_event=None, on_event=None, gateway_cap=None,
-             resume_concurrency=None):
+             resume_concurrency=None, retry_inbox=None):
     if resume_concurrency is not None and (not adaptive or not valid_int(resume_concurrency, 1, MAX_CONCURRENCY)):
         raise ValueError(f"恢复并发须为 1–{MAX_CONCURRENCY}")
     if not adaptive:
         return _fixed_schedule(batch, plan, api_key)
     with batch_lock(batch.folder):
         return _adaptive_schedule(batch, plan, api_key, stop_event=stop_event,
-                                  on_event=on_event, gateway_cap=gateway_cap, resume_concurrency=resume_concurrency)
+                                  on_event=on_event, gateway_cap=gateway_cap, resume_concurrency=resume_concurrency,
+                                  retry_inbox=retry_inbox)

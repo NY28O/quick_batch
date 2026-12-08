@@ -7,10 +7,11 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
-from PySide6.QtCore import QEventLoop, QRect, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QFile, QRect, QSize, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QGridLayout,
-                               QFrame, QGroupBox, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+                               QFrame, QGroupBox, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget,
                                QStyledItemDelegate,
                                QStyle, QStyleOptionViewItem, QTableWidget, QVBoxLayout,
@@ -20,11 +21,12 @@ from batch_image.capabilities import (PARAMETER_FIELDS, Gateway, is_local_codex_
                                       parameter_options, supports_operation)
 from batch_image.manifest import MAX_CONCURRENCY
 from batch_image.parameter_adapter import adapt_parameters, selection_options
-from batch_image.submission import execute_run, preview_run, resume_run, run_status
-from batch_image.workbench import list_batch_choices, list_workbench_runs, previously_submitted_ids
+from batch_image.submission import RunRetryInbox, execute_run, preview_run, queue_run_retry, resume_run, run_status
+from batch_image.workbench import (list_batch_choices, list_workbench_runs, previously_submitted_ids,
+                                   recycle_workbench_batch)
 
 
-STATE = {"pending": "待发送", "sending": "在途", "done": "成功", "failed": "失败", "uncertain": "待核查",
+STATE = {"pending": "待发送", "retry_pending": "待重试", "sending": "在途", "done": "成功", "failed": "失败", "uncertain": "待核查",
          "blocked": "输入不可用", "running": "提交中", "paused": "已暂停", "cooldown": "冷却中",
          "finished": "已完成", "stopped": "已停止", "attention": "待处理", "pausing": "正在暂停"}
 FIELDS = {"operation": "模式", "size": "尺寸", "quality": "质量", "n": "输出数量",
@@ -180,7 +182,129 @@ class StatePillDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class SubmitTaskTable(QTableWidget):
+class BatchPicker(QComboBox):
+    delete_requested = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.rows_popup = QFrame(self, Qt.WindowType.Popup)
+        outer = QVBoxLayout(self.rows_popup)
+        outer.setContentsMargins(3, 3, 3, 3)
+        self.popup_rows = QListWidget(self.rows_popup)
+        self.popup_rows.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.popup_rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self.popup_rows)
+        self.popup_rows.itemActivated.connect(self._choose)
+        self.popup_rows.itemClicked.connect(self._choose)
+        self.popup_escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.rows_popup)
+        self.popup_escape.activated.connect(self.hidePopup)
+
+    def showPopup(self):
+        if not self.count() or not self.isEnabled():
+            return
+        self.popup_rows.clear()
+        total_height, width = 16, self.width()
+        for index in range(self.count()):
+            if self.itemData(index) is None:
+                item = QListWidgetItem(self.popup_rows)
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+                item.setSizeHint(QSize(1, 5))
+                total_height += 5
+                continue
+            item = QListWidgetItem(self.popup_rows)
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, self.itemText(index))
+            row = QWidget(self.popup_rows)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(7, 1, 3, 1)
+            title = QLabel(self.itemText(index), row)
+            title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            title.setToolTip(self.itemText(index))
+            layout.addWidget(title, 1)
+            delete = QPushButton("删除", row)
+            delete.setAccessibleName(f"删除批次 {self.itemText(index)}")
+            delete.clicked.connect(lambda _=False, target=index: self._delete(target))
+            layout.addWidget(delete)
+            height = max(30, row.sizeHint().height())
+            item.setSizeHint(QSize(1, height))
+            self.popup_rows.setItemWidget(item, row)
+            if index == self.currentIndex():
+                self.popup_rows.setCurrentItem(item)
+            width = max(width, row.sizeHint().width() + 38)
+            total_height += height
+        screen = self.screen().availableGeometry()
+        position = self.mapToGlobal(self.rect().bottomLeft())
+        width, height = min(width, screen.width()), min(total_height, 290, screen.height())
+        position.setX(max(screen.left(), min(position.x(), screen.right() - width + 1)))
+        if position.y() + height > screen.bottom():
+            position.setY(max(screen.top(), self.mapToGlobal(self.rect().topLeft()).y() - height))
+        self.rows_popup.setGeometry(position.x(), position.y(), width, height)
+        self.rows_popup.show()
+        self.popup_rows.setFocus()
+
+    def hidePopup(self):
+        self.rows_popup.hide()
+        super().hidePopup()
+
+    def _choose(self, item):
+        index = item.data(Qt.ItemDataRole.UserRole)
+        if index is not None:
+            self.hidePopup()
+            self.setCurrentIndex(index)
+            self.activated.emit(index)
+
+    def _delete(self, index):
+        self.hidePopup()
+        self.delete_requested.emit(index)
+
+
+class CheckboxCellDelegate(QStyledItemDelegate):
+    def editorEvent(self, event, model, option, index):
+        # Painting stays native; the table handles the whole cell as a click target.
+        return False
+
+
+class CheckableRowsTable(QTableWidget):
+    check_columns = None
+
+    def __init__(self, rows, columns):
+        super().__init__(rows, columns)
+        self.setItemDelegateForColumn(CHECK, CheckboxCellDelegate(self))
+        self._check_press = None
+
+    def _toggle_at(self, index):
+        if not index.isValid() or (self.check_columns is not None and index.column() not in self.check_columns):
+            return False
+        marker = self.item(index.row(), CHECK)
+        if marker is None or not (marker.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+            return False
+        marker.setCheckState(Qt.CheckState.Unchecked if marker.checkState() == Qt.CheckState.Checked
+                             else Qt.CheckState.Checked)
+        return True
+
+    def mousePressEvent(self, event):
+        self._check_press = (self.indexAt(event.position().toPoint()) if event.button() == Qt.MouseButton.LeftButton
+                             and event.modifiers() == Qt.KeyboardModifier.NoModifier else None)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        index = self.indexAt(event.position().toPoint())
+        pressed, self._check_press = self._check_press, None
+        eligible = event.button() == Qt.MouseButton.LeftButton and index == pressed and index.isValid()
+        super().mouseReleaseEvent(event)
+        if eligible:
+            self._toggle_at(index)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if event.isAutoRepeat() or self._toggle_at(self.currentIndex()):
+                return
+        super().keyPressEvent(event)
+
+
+class SubmitTaskTable(CheckableRowsTable):
+    check_columns = (CHECK, TASK, GROUP, REFERENCE, OUTPUTS)
+
     def __init__(self):
         super().__init__(0, 7)
         self.manual_widths = {}
@@ -356,6 +480,10 @@ class ParameterPanel(QWidget):
             self.notes[field].setVisible(bool(notes))
 
 
+def move_batch_to_trash(path):
+    return QFile(str(path)).moveToTrash()
+
+
 class SubmitController:
     def __init__(self, window, page):
         self.window, self.page = window, page
@@ -364,6 +492,7 @@ class SubmitController:
         self.events = SimpleQueue()
         self.rows = {}
         self.unchecked = {}
+        self.checked_history = {}
         self.shown_batch = None
         self.gateway_batch = None
         self.past_ids = set()
@@ -373,6 +502,9 @@ class SubmitController:
         self.task_details = {}
         self.review_source = None
         self.review_items = {}
+        self.retry_inbox = RunRetryInbox()
+        self.active_run_id = None
+        self.deferred_retries = {}
         self.automating = False
         self.confirming = False
         self.loading = False
@@ -385,7 +517,11 @@ class SubmitController:
         self.status = QLabel("刷新模型列表后选择本次运行配置。")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.batch = QComboBox()
+        self.batch = BatchPicker()
+        self.batch.delete_requested.connect(lambda index: self.recycle_batches([index]))
+        self.manage_batch = QPushButton("批次管理")
+        self.manage_batch.clicked.connect(self.open_batch_manager)
+        self.batch_manager = None
         self.environment_endpoint = os.environ.get("BATCH_IMAGE_BASE_URL", "").strip()
         self.allow_environment_key = True
         self.endpoint = QLineEdit(self.environment_endpoint)
@@ -433,6 +569,11 @@ class SubmitController:
         self.max_rounds.setValue(3)
         self.max_rounds.setPrefix("最多 ")
         self.max_rounds.setSuffix(" 轮")
+        self.auto_requeue = QCheckBox("可重试失败自动回队")
+        self.requeue_selected = QPushButton("加入当前队列")
+        self.auto_requeue.toggled.connect(self.refresh_retry_policy)
+        self.max_rounds.valueChanged.connect(self.refresh_retry_policy)
+        self.requeue_selected.clicked.connect(self.queue_selected_retries)
         self.auto_retry.setToolTip("每轮先检查本地回图，仅重试明确可重试的失败，并等待网关冷却。")
         self.timing = QPushButton("用时记录")
         self.all = QPushButton("全选筛选结果")
@@ -445,7 +586,7 @@ class SubmitController:
         self.group_filter.setMinimumWidth(144)
         self.status_filter.setMinimumWidth(110)
         self.status_filter.addItem("全部状态", None)
-        for state in ("pending", "sending", "done", "failed", "uncertain", "blocked", "historical"):
+        for state in ("pending", "retry_pending", "sending", "done", "failed", "uncertain", "blocked", "historical"):
             self.status_filter.addItem(STATE.get(state, "已有运行"), state)
         self.selection_note = QLabel()
         self.selection_note.setWordWrap(True)
@@ -493,7 +634,7 @@ class SubmitController:
                                              if col == TASK else None)
         self.expanded_task = None
         self.inline_detail = None
-        self.review_table = QTableWidget(0, 3)
+        self.review_table = CheckableRowsTable(0, 3)
         self.review_table.setObjectName("submitReviewRows")
         self.review_table.setHorizontalHeaderLabels(["选择", "任务名称", "核查结果"])
         self.review_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -527,13 +668,25 @@ class SubmitController:
         self.parameter_button.setCheckable(True)
         self.batch.setMinimumContentsLength(9)
         self.batch.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.batch.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.batch.setMinimumWidth(55)
+        batch_controls = QWidget()
+        batch_layout = QHBoxLayout(batch_controls)
+        batch_layout.setContentsMargins(0, 0, 0, 0)
+        batch_layout.setSpacing(6)
+        batch_layout.addWidget(self.batch, 1)
+        batch_layout.addWidget(self.manage_batch)
         self.model.setMinimumContentsLength(7)
         self.model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.model.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.model.setMinimumWidth(98)
+        self.parameter_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.parameter_button.setMinimumWidth(76)
         for text, col, span in (("批次", 0, 1), ("模型", 1, 2), ("网关地址与密钥", 3, 1), ("参数", 4, 1)):
             label = QLabel(text)
             label.setObjectName("muted")
             form.addWidget(label, 0, col, 1, span)
-        for col, widget in enumerate((self.batch, self.model, self.fetch, self.connection, self.parameter_button)):
+        for col, widget in enumerate((batch_controls, self.model, self.fetch, self.connection, self.parameter_button)):
             form.addWidget(widget, 1, col)
         for col, stretch in ((0, 4), (1, 3), (4, 3)):
             form.setColumnStretch(col, stretch)
@@ -699,6 +852,11 @@ class SubmitController:
         self.review_note.setWordWrap(True)
         review_layout.addWidget(self.review_note)
         review_layout.addWidget(self.review_table, 1)
+        queue_actions = QHBoxLayout()
+        queue_actions.addWidget(self.auto_requeue)
+        queue_actions.addStretch(1)
+        queue_actions.addWidget(self.requeue_selected)
+        review_layout.addLayout(queue_actions)
         auto_actions = QHBoxLayout()
         auto_actions.addWidget(self.retry_uncertain)
         auto_actions.addStretch(1)
@@ -747,6 +905,14 @@ class SubmitController:
         footer_text.addWidget(self.reference_progress)
         footer.addLayout(footer_text, 1)
         self.send.setMinimumWidth(110)
+        self.footer_pause = QPushButton("暂停")
+        self.footer_resume = QPushButton("继续此运行")
+        self.footer_pause.hide()
+        self.footer_resume.hide()
+        self.footer_pause.clicked.connect(self.pause_current)
+        self.footer_resume.clicked.connect(self.resume_current)
+        footer.addWidget(self.footer_pause)
+        footer.addWidget(self.footer_resume)
         footer.addWidget(self.send)
         self.compact_back = QPushButton("返回检查")
         self.compact_confirm = QPushButton("确认发送")
@@ -784,6 +950,7 @@ class SubmitController:
         self.endpoint.textChanged.connect(self.gateway_address_changed)
         self.key.textChanged.connect(self.forget_catalog)
         self.model.currentIndexChanged.connect(self.refresh_parameters)
+        self.model.currentIndexChanged.connect(self.update_model_tooltip)
         self.background.toggled.connect(self.change_old_background)
         self.limit.valueChanged.connect(self.invalidate_check)
         for key, combo in self.parameters.items():
@@ -814,10 +981,10 @@ class SubmitController:
         self.status_filter.setCurrentIndex(0)
 
     def task_header_clicked(self, column):
-        if column != CHECK or self.busy or self.confirming:
+        if column != CHECK or self.busy or self.confirming or self.loading:
             return
-        visible = [self.tasks.item(row, CHECK).checkState() for task, row in self.rows.items()
-                   if task not in self.past_ids and not self.tasks.isRowHidden(row)]
+        visible = [self.tasks.item(row, CHECK).checkState() for row in self.rows.values()
+                   if not self.tasks.isRowHidden(row)]
         self.mark_tasks(Qt.CheckState.Unchecked if visible and all(value == Qt.CheckState.Checked for value in visible)
                         else Qt.CheckState.Checked)
 
@@ -843,7 +1010,7 @@ class SubmitController:
 
     def refresh_quick_parameters(self):
         panel = self._parameter_selection
-        model = self.model.currentText()
+        model = self.model_id()
         gateway_row = (self.catalog.models[model] if self.catalog and model in self.catalog.models else {})
         gateway_row = {**gateway_row, "endpoint": self.endpoint.text()}
         for field, combo in self.quick_parameters.items():
@@ -895,6 +1062,134 @@ class SubmitController:
         y = min(point.y() + 3, screen.bottom() - popup.height() + 1)
         popup.move(x, max(screen.top(), y))
         popup.show()
+
+    def open_batch_manager(self):
+        if not self.manage_batch.isEnabled() or (self.batch_manager and self.batch_manager.isVisible()):
+            return
+        dialog = self.batch_manager = QDialog(self.page)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda *_: setattr(self, "batch_manager", None))
+        dialog.setWindowTitle("批次管理")
+        dialog.resize(570, 320)
+        layout = QVBoxLayout(dialog)
+        search = QLineEdit()
+        search.setPlaceholderText("搜索批次")
+        search.setClearButtonEnabled(True)
+        layout.addWidget(search)
+        entries = [index for index in range(self.batch.count()) if self.batch.itemData(index) is not None]
+        table = CheckableRowsTable(len(entries), 4)
+        table.check_columns = (0, 1)
+        table.setHorizontalHeaderLabels(["选择", "批次名称", "状态", "操作"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.setColumnWidth(3, 124)
+        layout.addWidget(table, 1)
+        foot = QHBoxLayout()
+        count = QLabel()
+        open_folder = QPushButton("打开批次目录")
+        delete_marked = QPushButton("删除选中")
+        close = QPushButton("关闭")
+        foot.addWidget(count, 1)
+        foot.addWidget(open_folder)
+        foot.addWidget(delete_marked)
+        foot.addWidget(close)
+        layout.addLayout(foot)
+
+        def open_entry(index):
+            dialog.close()
+            self.batch.setCurrentIndex(index)
+
+        def open_directory():
+            row = table.currentRow()
+            if row < 0 or table.isRowHidden(row):
+                return
+            path = self.batch.itemData(entries[row])[0]
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                QMessageBox.warning(dialog, "打开批次目录", "无法打开批次目录。")
+
+        for row, index in enumerate(entries):
+            marker = QTableWidgetItem()
+            marker.setCheckState(Qt.CheckState.Unchecked)
+            table.setItem(row, 0, marker)
+            table.setItem(row, 1, QTableWidgetItem(self.batch.itemText(index)))
+            path = self.batch.itemData(index)[0]
+            recorded = (path / "first-send.json").is_file() or next((path / "runs").glob("*/run.json"), None) is not None
+            table.setItem(row, 2, QTableWidgetItem("有运行记录" if recorded else "未正式发送"))
+            actions = QWidget()
+            buttons = QHBoxLayout(actions)
+            buttons.setContentsMargins(2, 1, 2, 1)
+            buttons.setSpacing(4)
+            open_button, delete_button = QPushButton("打开"), QPushButton("删除")
+            open_button.clicked.connect(lambda _=False, target=index: open_entry(target))
+            delete_button.clicked.connect(lambda _=False, target=index: self.recycle_batches([target], dialog))
+            buttons.addWidget(open_button)
+            buttons.addWidget(delete_button)
+            table.setCellWidget(row, 3, actions)
+            table.setRowHeight(row, 35)
+
+        def marked():
+            return [index for row, index in enumerate(entries)
+                    if table.item(row, 0).checkState() == Qt.CheckState.Checked]
+
+        def update(*_):
+            term = search.text().strip().casefold()
+            for row, index in enumerate(entries):
+                table.setRowHidden(row, term not in self.batch.itemText(index).casefold())
+            n = len(marked())
+            count.setText(f"已选 {n} 个批次")
+            delete_marked.setEnabled(bool(n))
+            open_folder.setEnabled(table.currentRow() >= 0 and not table.isRowHidden(table.currentRow()))
+
+        search.textChanged.connect(update)
+        table.itemChanged.connect(update)
+        table.currentCellChanged.connect(update)
+        open_folder.clicked.connect(open_directory)
+        delete_marked.clicked.connect(lambda: self.recycle_batches(marked(), dialog))
+        close.clicked.connect(dialog.close)
+        update()
+        dialog.open()
+
+    def recycle_batches(self, indexes, dialog=None):
+        choices = [(self.batch.itemText(index), item[0]) for index in dict.fromkeys(indexes)
+                   if (item := self.batch.itemData(index))]
+        if not choices or not self.manage_batch.isEnabled():
+            return
+        names = "\n".join(label for label, _ in choices[:10])
+        if len(choices) > 10:
+            names += f"\n… 共 {len(choices)} 个批次"
+        answer = QMessageBox.question(
+            dialog or self.page, "确认移入回收站",
+            f"将所选批次移入系统回收站？\n\n{names}\n\n"
+            "此批次的任务、运行记录和批次目录内的回图将一并移入回收站。"
+            "原图、共用参考图和已导出到其他目录的文件会保留。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if dialog:
+            dialog.close()
+        self.cancel_thumbnails()
+        workspace = self.window.workspace
+
+        def recycle(_):
+            failures = []
+            for label, path in choices:
+                try:
+                    recycle_workbench_batch(workspace, path, move_batch_to_trash)
+                except (OSError, ValueError) as exc:
+                    failures.append(f"{label}：{exc}")
+            return failures
+
+        def finished(failures):
+            if failures:
+                QMessageBox.warning(self.page, "部分批次未移入回收站", "\n".join(failures))
+            self.refresh_batches()
+
+        self.busy_job(recycle, finished)
 
     def refresh_batches(self):
         if self.busy or self.confirming:
@@ -989,7 +1284,7 @@ class SubmitController:
                 if previous_group is not None and previous_group != group:
                     self.batch.insertSeparator(self.batch.count())
                 self.batch.addItem(label, (path, candidate))
-                self.batch.setItemData(self.batch.count() - 1, path.name, Qt.ItemDataRole.ToolTipRole)
+                self.batch.setItemData(self.batch.count() - 1, f"{label}\n{path.name}", Qt.ItemDataRole.ToolTipRole)
                 previous_group = group
             if old:
                 for index in range(self.batch.count()):
@@ -1000,6 +1295,7 @@ class SubmitController:
             self.batch.blockSignals(blocked)
 
     def select_batch(self, *_args, history=None):
+        self.batch.setToolTip(self.batch.currentText())
         self.cancel_thumbnails()
         self.close_task_detail()
         self.tasks.setRowCount(0)
@@ -1237,12 +1533,13 @@ class SubmitController:
                 self.show_status(loaded_status if isinstance(loaded_status, dict) else run_status(selected[0], run_id))
             except (OSError, ValueError, KeyError) as exc:
                 self.status.setText(f"无法读取运行：{exc}")
-        self.apply_filters()
         self.update_buttons()
+        self.apply_filters()
 
     def update_buttons(self):
         enabled = not (self.busy or self.confirming or self.loading)
         selected = self.batch.currentData() is not None
+        self.manage_batch.setEnabled(enabled and selected and self.load_ready)
         ready = selected and self.catalog is not None and self.model.currentIndex() >= 0
         for widget in (self.batch, self.reload, self.endpoint, self.key, self.model,
                        self.limit, self.run, self.all, self.none, self.connection, self.parameter_button,
@@ -1261,33 +1558,52 @@ class SubmitController:
         self.send.setEnabled(can_preview)
         can_stop = self.stop is not None and not self.stop.is_set()
         self.pause.setEnabled(can_stop and not self.automating)
+        self.footer_pause.setVisible(self.stop is not None and not self.automating)
+        self.footer_pause.setEnabled(self.pause.isEnabled())
+        self.footer_pause.setText("暂停" if can_stop else "正在暂停…")
         counts = (getattr(self, "last", None) or {}).get("counts", {})
         historical = self.load_ready and selected and self.run.currentData() is not None
-        self.resume.setEnabled(enabled and historical
-                               and bool(counts.get("pending") or counts.get("blocked") or counts.get("sending")))
+        self.resume.setEnabled(enabled and historical and any(
+            counts.get(state) for state in ("pending", "retry_pending", "blocked", "sending")))
+        self.footer_resume.setEnabled(self.resume.isEnabled())
+        self.footer_resume.setVisible(self.resume.isEnabled() and (
+            (getattr(self, "last", None) or {}).get("scheduler", {}).get("state") == "paused"
+            or bool(counts.get("retry_pending"))))
         reviewable = bool(counts.get("uncertain") or counts.get("failed") or counts.get("blocked"))
         self.review_uncertain.setEnabled(enabled and historical and reviewable)
         self.retry_uncertain.setEnabled(enabled and historical and bool(self.selected_uncertain_ids()))
         self.auto_retry.setEnabled(enabled and historical and (reviewable or bool(self.review_items)))
-        self.max_rounds.setEnabled(enabled)
+        active = self.busy and self.active_run_id is not None and not self.automating
+        self.max_rounds.setEnabled(enabled or active)
+        self.auto_requeue.setEnabled(enabled or active)
+        latest = historical and self.history and self.history[0]["run_id"] == self.run.currentData()
+        queue_source = self.active_run_id if active else self.run.currentData() if enabled and latest else None
+        self.requeue_selected.setEnabled(bool(queue_source and self.review_source == (self.shown_batch, queue_source)
+                                              and self.selected_requeue_ids()))
         self.stop_auto.setVisible(self.automating)
         self.stop_auto.setEnabled(can_stop)
-        self.review_table.setEnabled(enabled)
+        self.review_table.setEnabled(enabled or active)
         self.timing.setEnabled(enabled and selected)
 
     def sync_task_flags(self):
         previous = self.tasks.blockSignals(True)
+        historical_checks = self.checked_history.get(self.shown_batch, set())
         try:
             for task_id, row in self.rows.items():
                 item = self.tasks.item(row, CHECK)
-                eligible = task_id not in self.past_ids
-                flags = Qt.ItemFlag.ItemIsEnabled
-                if not (self.busy or self.confirming or self.loading) and eligible:
+                historical = task_id in self.past_ids
+                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                if not (self.busy or self.confirming or self.loading):
                     flags |= Qt.ItemFlag.ItemIsUserCheckable
                 if flags != item.flags():
                     item.setFlags(flags)
-                if not eligible and item.checkState() != Qt.CheckState.Unchecked:
-                    item.setCheckState(Qt.CheckState.Unchecked)
+                if historical:
+                    state = Qt.CheckState.Checked if task_id in historical_checks else Qt.CheckState.Unchecked
+                    if item.checkState() != state:
+                        item.setCheckState(state)
+                hint = "已有运行的任务不计入新运行。续跑和重跑仍使用原入口。" if historical else ""
+                if item.toolTip() != hint:
+                    item.setToolTip(hint)
         finally:
             self.tasks.blockSignals(previous)
 
@@ -1309,17 +1625,24 @@ class SubmitController:
     def update_selection_note(self):
         visible = sum(not self.tasks.isRowHidden(row) for row in self.rows.values())
         selected = self.selected_ids()
-        hidden = self.hidden_selected_count(selected)
+        checked = self.checked_task_ids()
+        hidden = self.hidden_selected_count(checked)
+        historical = len(checked) - len(selected)
         estimate = self.estimated_images(selected)
-        self.selection_note.setText(f"已勾选 {len(selected)} 项　预计回图 {estimate} 张"
+        selection = f"已勾选 {len(checked)} 项"
+        history_note = f" · 历史 {historical} 项不计入新运行" if historical else ""
+        self.selection_note.setText(f"{selection}　预计回图 {estimate} 张{history_note}"
                                     + (f"　·　其中 {hidden} 项因筛选隐藏" if hidden else ""))
         self.filter_note.setText(f"当前筛选 {visible} 项 · 全选仅作用于当前筛选结果")
-        self.check_note.setText(f"已勾选 {len(selected)} 项" + (f" · 隐藏 {hidden} 项" if hidden else ""))
+        self.check_note.setText(selection + (f" · 历史 {historical} 项" if historical else "")
+                                + (f" · 隐藏 {hidden} 项" if hidden else ""))
         self.preview_filter_note.setText(self.filter_note.text())
-        self.preview_check_note.setText(self.check_note.text())
+        hidden_in_run = self.hidden_selected_count(selected)
+        self.preview_check_note.setText(f"本次发送 {len(selected)} 项" +
+                                        (f" · 隐藏 {hidden_in_run} 项" if hidden_in_run else ""))
         selectable = [task for task, row in self.rows.items()
-                      if task not in self.past_ids and not self.tasks.isRowHidden(row)]
-        checked = set(selected)
+                      if not self.tasks.isRowHidden(row)]
+        checked = set(checked)
         self.tasks.horizontalHeaderItem(CHECK).setText(
             "☑" if selectable and checked.issuperset(selectable) else "◩" if checked.intersection(selectable) else "☐")
         groups = self.group_filter.count() - 1
@@ -1340,19 +1663,15 @@ class SubmitController:
         return sum(count(self.task_data[task_id]) for task_id in ids)
 
     def mark_tasks(self, state):
-        if self.busy or self.shown_batch is None:
+        if self.busy or self.confirming or self.loading or self.shown_batch is None:
             return
-        unchecked = self.unchecked.setdefault(self.shown_batch, set())
         previous = self.tasks.blockSignals(True)
         try:
             for task_id, row in self.rows.items():
-                if task_id in self.past_ids or self.tasks.isRowHidden(row):
+                if self.tasks.isRowHidden(row):
                     continue
                 self.tasks.item(row, CHECK).setCheckState(state)
-                if state == Qt.CheckState.Checked:
-                    unchecked.discard(task_id)
-                else:
-                    unchecked.add(task_id)
+                self.remember_task_check(task_id, state == Qt.CheckState.Checked)
         finally:
             self.tasks.blockSignals(previous)
         self.invalidate_check()
@@ -1364,14 +1683,18 @@ class SubmitController:
         if task is None:
             return
         task_id = task.data(Qt.ItemDataRole.UserRole)
-        if task_id is None or task_id in self.past_ids:
+        if task_id is None:
             return
-        unchecked = self.unchecked.setdefault(self.shown_batch, set())
-        if item.checkState() == Qt.CheckState.Checked:
-            unchecked.discard(task_id)
-        else:
-            unchecked.add(task_id)
+        self.remember_task_check(task_id, item.checkState() == Qt.CheckState.Checked)
         self.invalidate_check()
+
+    def remember_task_check(self, task_id, checked):
+        historical = task_id in self.past_ids
+        state = (self.checked_history if historical else self.unchecked).setdefault(self.shown_batch, set())
+        if checked == historical:
+            state.add(task_id)
+        else:
+            state.discard(task_id)
 
     def invalidate_check(self):
         self.details.clear()
@@ -1424,7 +1747,7 @@ class SubmitController:
                 "inherit_fields": tuple(sorted(key for key, value in self._values.items() if value == _INHERIT))}
 
     def refresh_parameters(self, *_):
-        model = self.model.currentText()
+        model = self.model_id()
         catalog = self.catalog
         effective_background = self._parameter_selection.get("background", "default")
         self._supports_edit = True
@@ -1526,6 +1849,7 @@ class SubmitController:
             self.busy, self.stop = False, None
             self.automating = False
             self.drain_events()
+            self.active_run_id = None
             success(value)
             self.update_buttons()
 
@@ -1535,6 +1859,8 @@ class SubmitController:
                 self.review_note.setText("自动重跑中止。查看提交状态了解原因。")
             self.automating = False
             self.drain_events()
+            self.active_run_id = None
+            self.deferred_retries.clear()
             self.status.setText(message)
             self.update_buttons()
 
@@ -1546,7 +1872,7 @@ class SubmitController:
         self.update_buttons()
 
     def discover(self):
-        last_model = self.model.currentText()
+        last_model = self.model_id()
         self.forget_catalog()
         endpoint = self.endpoint.text().strip()
         try:
@@ -1565,29 +1891,50 @@ class SubmitController:
         def update(catalog):
             self.gateway, self.catalog = gateway, catalog
             previous = self.model.blockSignals(True)
-            for model in catalog.models:
-                self.model.addItem(model)
-            if last_model in catalog.models:
-                self.model.setCurrentText(last_model)
-            self.model.blockSignals(previous)
+            is_codex = catalog.source == "codex_plus_plus"
+            selection = catalog.image_selection
+            try:
+                for model in catalog.models:
+                    label = f"{selection[1]} · {model}" if selection and model == selection[2] else model
+                    self.model.addItem(label, model)
+                if is_codex:
+                    self.model.setCurrentIndex(self.model.findData(selection[2]) if selection else -1)
+                elif last_model in catalog.models:
+                    self.model.setCurrentIndex(self.model.findData(last_model))
+            finally:
+                self.model.blockSignals(previous)
+            self.update_model_tooltip()
             self.refresh_parameters()
             self.model_list_state.setText("模型列表已更新")
             self.set_gateway_state(True)
-            if catalog.source == "codex_plus_plus":
-                message = (f"已从 Codex++ 读取 {len(catalog.models)} 个生图模型。实际出图使用的模型可在 Codex++ 请求日志核对。"
-                           if catalog.models else "Codex++ 当前供应商池没有可选生图模型，请核对「Agent 接入」的配置。")
+            if is_codex:
+                if selection and self.model.currentIndex() >= 0:
+                    message = f"已同步 Codex++ 生图设置：{selection[1]} · {selection[2]}"
+                elif catalog.models:
+                    message = "未匹配到 Codex++ 当前生图设置，请核对「Agent 接入」或手动选择模型。"
+                else:
+                    message = "Codex++ 当前供应商池没有可选生图模型，请核对「Agent 接入」的配置。"
             else:
                 message = f"已读取 {len(catalog.models)} 个模型。" if catalog.models else "网关未返回可选模型，请刷新。"
             self.status.setText(message)
 
         self.busy_job(lambda stop: gateway.discover(), update)
 
+    def model_id(self):
+        return self.model.currentData() or self.model.currentText()
+
+    def update_model_tooltip(self, *_):
+        self.model.setToolTip(self.model.currentText())
+
     def settings(self):
-        return self.model.currentText(), self._parameter_selection.get("background", "default")
+        return self.model_id(), self._parameter_selection.get("background", "default")
+
+    def checked_task_ids(self):
+        return [task_id for task_id, row in self.rows.items()
+                if self.tasks.item(row, CHECK).checkState() == Qt.CheckState.Checked]
 
     def selected_ids(self):
-        return [task_id for task_id, row in self.rows.items()
-                if task_id not in self.past_ids and self.tasks.item(row, CHECK).checkState() == Qt.CheckState.Checked]
+        return [task_id for task_id in self.checked_task_ids() if task_id not in self.past_ids]
 
     def hidden_selected_count(self, ids=None):
         return sum(self.tasks.isRowHidden(self.rows[task_id]) for task_id in (self.selected_ids() if ids is None else ids))
@@ -1600,7 +1947,56 @@ class SubmitController:
         return [task_id for task_id in self.checked_review_ids()
                 if self.review_items[task_id].get("manual_retryable", True)]
 
+    def refresh_retry_policy(self, *_):
+        self.retry_inbox.set_policy(self.auto_requeue.isChecked(), self.max_rounds.value())
+        self.update_buttons()
+
+    def selected_requeue_ids(self):
+        return [item for item in self.checked_review_ids()
+                if self.review_items[item].get("retry_eligible", self.review_items[item].get("retryable", False))
+                and self.review_items[item].get("retry_count", 0) < self.max_rounds.value()]
+
+    def queue_selected_retries(self):
+        ids = self.selected_requeue_ids()
+        if not ids or not self.requeue_selected.isEnabled():
+            return
+        batch, run_id = self.review_source
+        if self.busy:
+            if not self.retry_inbox.enqueue(run_id, ids):
+                waiting = self.deferred_retries.setdefault(run_id, {})
+                waiting.update(dict.fromkeys(ids))
+            self.review_note.setText(f"正在核对并加入队列：{len(ids)} 项")
+            return
+        limit = self.max_rounds.value()
+
+        def queued(result):
+            self.show_status(result)
+            self.update_buttons()
+            self.review_note.setText(f"已加入当前队列 {len(ids)} 项，继续此运行时发送。")
+
+        self.busy_job(lambda _: queue_run_retry(batch, run_id, ids, max_retries=limit), queued)
+
+    @staticmethod
+    def review_row_from_status(item):
+        state = item.get("state")
+        if item.get("superseded") or state not in {"uncertain", "failed", "blocked"}:
+            return None
+        reason = item.get("reason", "")
+        retryable = bool(item.get("retry_eligible"))
+        if retryable:
+            tag = "请求失败 · 可重试"
+        elif reason in {"output_io_error", "input_unavailable_or_changed", "parameter_rejected", "request_rejected"}:
+            tag = "不自动重发"
+        else:
+            tag = "接单不明 · 需确认" if reason in {
+                "no_confirmed_response", "previous_process_interrupted", "unexpected_http_status", "rate_limited"
+            } else "需人工确认"
+        return {**item, "retryable": retryable, "tag": tag,
+                "manual_retryable": state != "blocked",
+                "message": item.get("message") or REASONS.get(reason, reason)}
+
     def set_review_rows(self, rows, *, source):
+        checked = set(self.checked_review_ids()) if self.review_source == source else set()
         self.review_source = source
         self.review_items = {}
         self.review_table.blockSignals(True)
@@ -1617,16 +2013,16 @@ class SubmitController:
                 self.review_table.insertRow(row)
                 marker = QTableWidgetItem()
                 marker.setData(Qt.ItemDataRole.UserRole, task_id)
-                marker.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-                marker.setCheckState(Qt.CheckState.Unchecked)
+                marker.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+                marker.setCheckState(Qt.CheckState.Checked if task_id in checked else Qt.CheckState.Unchecked)
                 self.review_table.setItem(row, 0, marker)
                 task = self.task_data.get(task_id, {})
                 self.review_table.setRowHeight(row, 47)
                 name = QTableWidgetItem(task.get("name") or task_id)
                 name.setData(Qt.ItemDataRole.UserRole, item.get("message") or "")
                 self.review_table.setItem(row, 1, name)
-                tag = ("可重试" if item.get("retryable") else "需人工确认"
-                       if item.get("manual_retryable", True) else "不自动重发")
+                tag = item.get("tag") or ("可重试" if item.get("retryable") else "需人工确认"
+                                          if item.get("manual_retryable", True) else "不自动重发")
                 cell = QTableWidgetItem(tag)
                 cell.setForeground(QColor("#c8bcfa" if item.get("retryable") else "#efc589"))
                 cell.setToolTip(item.get("message", ""))
@@ -1688,7 +2084,7 @@ class SubmitController:
                 return
             self.status.setText("正在创建独立重跑记录…")
             self.busy_job(lambda stop: execute_uncertain_retry(batch, preview, gateway, stop_event=stop,
-                                                               on_event=self.events.put),
+                                                               on_event=self.events.put, retry_inbox=self.retry_inbox),
                           self.run_finished, pausable=True)
 
         self.busy_job(lambda _: preview_uncertain_retry(batch, run_id, ids, gateway), confirm)
@@ -1705,7 +2101,15 @@ class SubmitController:
             self.status.setText(str(exc))
             return
         rounds = self.max_rounds.value()
-        ids = self.checked_review_ids() or None
+        ids = self.checked_review_ids()
+        if not ids:
+            answer = QMessageBox.question(self.page, "重跑全部可重试项",
+                                          f"未勾选任务。是否重跑此运行中全部可安全重试项（最多 {rounds} 轮）？",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                          QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            ids = None
         self.automating = True
         self.review_note.setText(f"自动重跑已启动 · 最多 {rounds} 轮。每轮先检查本地回图。")
         self.status.setText("正在核查可重试项…")
@@ -1839,7 +2243,8 @@ class SubmitController:
             gateway = self.gateway
             self.status.setText("正在复核配置，准备提交…")
             self.busy_job(lambda stop: execute_run(selected[0], preview, gateway, stop_event=stop,
-                                                 on_event=self.events.put), self.run_finished, pausable=True)
+                                                 on_event=self.events.put, retry_inbox=self.retry_inbox),
+                          self.run_finished, pausable=True)
 
     def show_preview_task_notes(self, preview):
         reasons = {}
@@ -2080,7 +2485,7 @@ class SubmitController:
         if not confirmed:
             return
         self.busy_job(lambda stop: resume_run(batch, run_id, gateway, stop_event=stop, on_event=self.events.put,
-                                             resume_concurrency=concurrency),
+                                              resume_concurrency=concurrency, retry_inbox=self.retry_inbox),
                       self.run_finished, pausable=True)
 
     def run_finished(self, result):
@@ -2090,24 +2495,39 @@ class SubmitController:
         if not selected:
             return
         batch = selected[0]
+        deferred = list(self.deferred_retries.pop(run_id, {}))
+        limit = self.max_rounds.value()
 
         def load(_):
             from batch_image.timing import read_run_timing
 
             choices = list_batch_choices(self.window.workspace) if run_id else None
+            feedback = ""
+            if deferred:
+                try:
+                    queue_run_retry(batch, run_id, deferred, max_retries=limit)
+                    feedback = f"已加入当前队列 {len(deferred)} 项，继续此运行时发送。"
+                except (OSError, ValueError) as exc:
+                    feedback = str(exc)
             history = self.read_history(batch)
             try:
                 record = read_run_timing(batch / "runs" / run_id) if finished else None
             except (OSError, ValueError, KeyError):
                 record = None
-            return choices, (*history[:2], result), record
+            try:
+                latest_status = run_status(batch, run_id) if run_id else result
+            except (OSError, ValueError, KeyError):
+                latest_status = result
+            return choices, (*history[:2], latest_status), record, feedback
 
         def apply(value):
-            choices, history, record = value
+            choices, history, record, feedback = value
             if choices is not None:
                 self.refresh_batch_choices(preserve_missing=True, choices=choices)
             self.refresh_runs(run_id, loaded=history)
-            self.show_status(result)
+            self.show_status(history[2])
+            if feedback:
+                self.review_note.setText(feedback)
             if record:
                 average, total = record.get("avg_image_seconds"), record.get("elapsed_seconds")
                 parts = [f"单张平均 {average:.2f} 秒" if average is not None else "单张平均未记录",
@@ -2195,8 +2615,16 @@ class SubmitController:
             self.show_row(item)
         if "requests" in status:
             self.apply_filters()
+            if run_id := status.get("run_id") or self.run.currentData():
+                source = self.shown_batch, run_id
+                rows = [row for item in status["requests"] if (row := self.review_row_from_status(item))]
+                self.set_review_rows(rows, source=source)
+                if rows:
+                    self.review_note.setText("已按失败原因分类。可检测本地回图后再处理。")
         counts = status.get("counts", {})
-        count_text = '　'.join(f'{STATE[key]} {counts.get(key, 0)}' for key in ('pending', 'sending', 'done', 'failed', 'uncertain'))
+        count_text = '　'.join(f'{STATE[key]} {counts.get(key, 0)}'
+                              for key in ('pending', 'retry_pending', 'sending', 'done', 'failed', 'uncertain')
+                              if key != 'retry_pending' or counts.get(key))
         scheduler = status.get("scheduler", {})
         cap = status.get("next_concurrency") or scheduler.get("concurrency")
         state = STATE.get(scheduler.get("state"), "")
@@ -2214,6 +2642,7 @@ class SubmitController:
             updating = True
         else:
             updating = False
+        updates, feedback = {}, ""
         for _ in range(200):
             try:
                 event = self.events.get_nowait()
@@ -2221,10 +2650,28 @@ class SubmitController:
                 break
             if "counts" in event:
                 self.show_status(event)
+            if self.busy and self.stop is not None and not self.automating and event.get("run_id"):
+                self.active_run_id = event["run_id"]
+            if event.get("type") in {"retry_queued", "retry_rejected"}:
+                feedback = event.get("message") or "任务已加入当前队列。"
             if isinstance(event.get("state"), dict):
-                self.show_row(event["state"])
+                item = event["state"]
+                self.show_row(item)
+                if self.active_run_id and self.active_run_id == event.get("run_id"):
+                    updates[item["id"]] = self.review_row_from_status(item)
                 if self.status_filter.currentData() is not None:
                     self.apply_filters()
+        if self.active_run_id and (updates or feedback):
+            source = self.shown_batch, self.active_run_id
+            rows = dict(self.review_items) if self.review_source == source else {}
+            for task_id, row in updates.items():
+                if row is None:
+                    rows.pop(task_id, None)
+                else:
+                    rows[task_id] = row
+            self.set_review_rows(rows.values(), source=source)
+            if feedback or rows:
+                self.review_note.setText(feedback or "已按失败原因分类。")
         last = getattr(self, "last", None)
         if not updating and last and last.get("scheduler", {}).get("state") == "cooldown":
             # 计时刷新只更新显示，所有派发继续由调度器控制。

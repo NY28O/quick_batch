@@ -109,6 +109,61 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual({row['state'] for row in status}, {'unknown'})
         self.assertEqual(self.calls, [('/gw/codex/v1/models', 'Bearer test-key')])
 
+    def test_codex_image_selection_uses_the_exact_enabled_supplier(self):
+        self.data = {'data': [{'id': 'gpt-image-listed'}]}
+        self.write_codex_routes(provider_list='gpt-image-listed')
+        path = Path(self.cwd.name) / '.codex-session-delete' / 'gateway.json'
+        config = json.loads(path.read_text(encoding='utf-8'))
+        config['providers'][0]['relay']['name'] = 'Main'
+        config['providers'][1]['relay'].update(name='Official', modelList='gpt-image-listed')
+        config['bindings']['codex']['poolExclude'] = []
+        config['imageModels'] = {'codex': 'excluded/gpt-image-listed'}
+        path.write_text(json.dumps(config), encoding='utf-8')
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            official = self.codex_gateway().discover()
+            self.assertEqual(official.image_selection, ('excluded', 'Official', 'gpt-image-listed'))
+            config['bindings']['codex']['poolExclude'] = ['excluded']
+            path.write_text(json.dumps(config), encoding='utf-8')
+            hidden = self.codex_gateway().discover()
+            self.assertEqual(hidden.image_selection, ('excluded', 'Official', 'gpt-image-listed'))
+            self.assertIn('gpt-image-listed', hidden.models)
+            config['bindings']['codex']['poolExclude'] = []
+            config['imageModels']['codex'] = 'main/gpt-image-listed'
+            path.write_text(json.dumps(config), encoding='utf-8')
+            main = self.codex_gateway().discover()
+            self.assertEqual(main.image_selection, ('main', 'Main', 'gpt-image-listed'))
+            self.assertEqual(official.route_config_identity, main.route_config_identity)
+
+    def test_explicit_codex_image_model_does_not_depend_on_pool_or_advertised_capabilities(self):
+        self.data = {'data': [{'id': 'gpt-image-listed'}]}
+        self.write_codex_routes(provider_list='gpt-image-listed')
+        path = Path(self.cwd.name) / '.codex-session-delete' / 'gateway.json'
+        config = json.loads(path.read_text(encoding='utf-8'))
+        relay = config['providers'][1]['relay']
+        relay.update(id='fixture:relay/with-slash', name='冰川GPT', modelList='nano-banana-2.1 nano-banana-2.0')
+        config['bindings']['codex']['poolExclude'] = [relay['id']]
+        config['imageModels'] = {'codex': f"{relay['id']}/nano-banana-2.1"}
+        path.write_text(json.dumps(config), encoding='utf-8')
+
+        with patch('pathlib.Path.home', return_value=Path(self.cwd.name)):
+            catalog = self.codex_gateway().discover()
+            self.assertEqual(catalog.image_selection, (relay['id'], '冰川GPT', 'nano-banana-2.1'))
+            self.assertEqual(set(catalog.models), {'nano-banana-2.1', 'gpt-image-listed'})
+            checks = check_parameters(catalog, 'nano-banana-2.1', 'edit', {})
+            self.assertEqual(next(row['state'] for row in checks if row['field'] == 'operation'), 'unknown')
+
+            self.data['data'].append({'id': 'nano-banana-2.1', 'capabilities': {'operations': ['edit']}})
+            catalog = self.codex_gateway().discover()
+            self.assertEqual(next(row['state'] for row in
+                                  check_parameters(catalog, 'nano-banana-2.1', 'edit', {})
+                                  if row['field'] == 'operation'), 'supported')
+
+            config['providers'][1]['enabled'] = False
+            path.write_text(json.dumps(config), encoding='utf-8')
+            catalog = self.codex_gateway().discover()
+            self.assertIsNone(catalog.image_selection)
+            self.assertNotIn('nano-banana-2.1', catalog.models)
+
     def test_local_codex_route_changes_invalidate_probes_without_gateway_route_identity(self):
         self.data = {'data': [{'id': 'gpt-image-listed'}]}
         self.write_codex_routes(provider_list='gpt-image-listed', relay_token='relay-test-key')

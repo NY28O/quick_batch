@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from threading import Lock
 
 from . import runner
 from .capabilities import PARAMETER_FIELDS, check_parameters, load_probe, save_probe
@@ -11,7 +12,8 @@ from .manifest import MAX_CONCURRENCY, canonical, read_json, sha, valid_int
 from .parameter_adapter import adapt_parameters
 from .provider import validate_endpoint
 from .workbench import (GROUP_LABELS, _checked, _run_path, _selected, _verify, batch_operation,
-                        create_run_snapshot, load_candidate_snapshot, load_run_snapshot, previously_submitted_ids,
+                        create_run_snapshot, list_workbench_runs, load_candidate_snapshot, load_run_snapshot,
+                        previously_submitted_ids,
                         record_artifact, record_first_batch_send)
 
 
@@ -285,7 +287,81 @@ class WorkbenchRun(runner.Batch):
                         owned_dirs=owned_dirs)
 
 
-def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, source_run_id=None, auto_retry=False):
+class RunRetryInbox:
+    """界面只发送命令，持有批次锁的调度线程负责修改队列。"""
+
+    def __init__(self, *, enabled=False, max_retries=3):
+        self._lock = Lock()
+        self._run_id = None
+        self._commands = []
+        self.set_policy(enabled, max_retries)
+
+    def set_policy(self, enabled, max_retries):
+        _check_retry_limit(max_retries)
+        with self._lock:
+            self._policy = (bool(enabled), max_retries)
+
+    def enqueue(self, run_id, selected_ids):
+        if (not isinstance(selected_ids, (list, tuple)) or not selected_ids
+                or any(not isinstance(task_id, str) for task_id in selected_ids)):
+            raise ValueError("请选择此运行中待重试的任务")
+        with self._lock:
+            if self._run_id is None or self._run_id != run_id:
+                return False
+            self._commands.append(tuple(selected_ids))
+            return True
+
+    def _open(self, run_id):
+        with self._lock:
+            self._run_id = run_id
+            self._commands.clear()
+
+    def _read(self, *, close=False, close_if_idle=None):
+        with self._lock:
+            commands, self._commands = self._commands, []
+            closed = close or (not commands and self._policy == close_if_idle)
+            if closed:
+                self._run_id = None
+            return (*self._policy, commands, closed)
+
+
+def _check_retry_limit(max_retries):
+    if not valid_int(max_retries, 1, 99):
+        raise ValueError("重试次数上限必须为 1–99")
+
+
+def queue_run_retry(batch_dir, run_id, selected_ids, *, max_retries=3):
+    """持久化最新运行中勾选的安全重试项，不发送请求。"""
+    from .uncertain_review import _registry_by_task, safe_rate_limit_retryable
+
+    _check_retry_limit(max_retries)
+    batch_dir = _checked(Path(batch_dir))
+    with batch_operation(batch_dir):
+        runs = list_workbench_runs(batch_dir)
+        if not runs or runs[0]["run_id"] != run_id:
+            raise ValueError("只能将此批次的最新运行加入重试队列")
+        batch = WorkbenchRun(batch_dir, run_id)
+        plan = batch.load()
+        tasks = {task["id"]: task for task in plan["requests"]}
+        if (not isinstance(selected_ids, (list, tuple)) or not selected_ids
+                or any(not isinstance(task_id, str) or task_id not in tasks for task_id in selected_ids)
+                or len(set(selected_ids)) != len(selected_ids)):
+            raise ValueError("请选择此运行中待重试的任务")
+        rows = {task_id: batch.get(task) for task_id, task in tasks.items()}
+        registered = _registry_by_task(batch_dir, run_id)
+        for task_id in selected_ids:
+            row = rows[task_id]
+            if (row.get("retry_count", 0) >= max_retries
+                    or not safe_rate_limit_retryable(batch, tasks[task_id], row, registered=registered)):
+                raise ValueError(f"{task_id} 不符合安全重试条件或已达重试次数上限")
+        order = max((row.get("retry_order", 0) for row in rows.values()), default=0)
+        for offset, task_id in enumerate(selected_ids, 1):
+            batch.set(tasks[task_id], "retry_pending", **runner.retry_queue_details(rows[task_id], order + offset))
+        return run_status(batch_dir, run_id)
+
+
+def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, source_run_id=None, auto_retry=False,
+                retry_inbox=None):
     batch_dir = _checked(Path(batch_dir))
     if preview["endpoint"] != gateway.endpoint or preview["batch_dir"] != str(batch_dir):
         raise ValueError("批次或网关与已确认的设置不同")
@@ -334,30 +410,48 @@ def execute_run(batch_dir, preview, gateway, *, stop_event=None, on_event=None, 
                              for item in _selected(candidate, run["selected_ids"])]}
         batch.init(plan)
         try:
-            return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event)
+            return _schedule(batch, plan, gateway, catalog.max_concurrency, stop_event, on_event,
+                             retry_inbox=retry_inbox)
         finally:
             if source_run_id is None:
                 record_first_batch_send(batch_dir)
 
 
-def _schedule(batch, plan, gateway, gateway_cap, stop_event, on_event, *, resume_concurrency=None):
+def _schedule(batch, plan, gateway, gateway_cap, stop_event, on_event, *, resume_concurrency=None,
+              retry_inbox=None):
     def emit(event):
         if on_event is not None:
             on_event({"run_id": batch.run_id, **event})
 
-    status = runner.schedule(batch, plan, gateway.api_key, adaptive=True, stop_event=stop_event,
-                             on_event=emit, gateway_cap=gateway_cap, resume_concurrency=resume_concurrency)
+    if retry_inbox is not None:
+        retry_inbox._open(batch.run_id)
+    try:
+        status = runner.schedule(batch, plan, gateway.api_key, adaptive=True, stop_event=stop_event,
+                                 on_event=emit, gateway_cap=gateway_cap, resume_concurrency=resume_concurrency,
+                                 retry_inbox=retry_inbox)
+    finally:
+        if retry_inbox is not None:
+            retry_inbox._read(close=True)
     return {**status, "run_id": batch.run_id}
 
 
-def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, resume_concurrency=None):
+def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, resume_concurrency=None,
+               retry_inbox=None):
+    from .uncertain_review import is_explicit_rate_limit, retry_taken_by_children
+
     batch_dir = _checked(Path(batch_dir))
     with batch_operation(batch_dir):
         batch = WorkbenchRun(batch_dir, run_id)
         plan = batch.load()
         if gateway.endpoint != plan["endpoint"]:
             raise ValueError("继续时须使用原运行网关")
-        pending = [task for task in plan["requests"] if batch.get(task)["state"] in ("pending", "blocked")]
+        taken = retry_taken_by_children(batch_dir, run_id) if retry_inbox is not None else set()
+        pending = []
+        for task in plan["requests"]:
+            row = batch.get(task)
+            if (row["state"] in ("pending", "blocked", "retry_pending")
+                    or (retry_inbox is not None and task["id"] not in taken and is_explicit_rate_limit(row))):
+                pending.append(task)
         run = load_run_snapshot(batch_dir, run_id)
         # 网关降限时收紧；未声明或升限时沿用已确认的上限。
         cap = run["scheduler"]["gateway_limit"]
@@ -375,15 +469,43 @@ def resume_run(batch_dir, run_id, gateway, *, stop_event=None, on_event=None, re
                 raise ValueError("原运行模型已下线或原参数与当前网关能力冲突")
             cap = min(cap or MAX_CONCURRENCY, catalog.max_concurrency or MAX_CONCURRENCY)
         try:
-            return _schedule(batch, plan, gateway, cap, stop_event, on_event, resume_concurrency=resume_concurrency)
+            return _schedule(batch, plan, gateway, cap, stop_event, on_event,
+                             resume_concurrency=resume_concurrency, retry_inbox=retry_inbox)
         finally:
             if not (run.get("retry_of") or run["scheduler"].get("source_run_id")):
                 record_first_batch_send(batch_dir)
 
 
 def run_status(batch_dir, run_id):
+    from .uncertain_review import (REVIEWABLE_STATES, _registry_by_task, is_explicit_rate_limit, retry_taken_by_children,
+                                   safe_rate_limit_retryable)
+
     batch_dir = _checked(Path(batch_dir))
     batch = WorkbenchRun(batch_dir, run_id)
     plan = batch.load()
     run = load_run_snapshot(batch_dir, run_id)
-    return {**runner.adaptive_status(batch, plan, gateway_cap=run["scheduler"]["gateway_limit"]), "run_id": run_id}
+    status = runner.adaptive_status(batch, plan, gateway_cap=run["scheduler"]["gateway_limit"])
+    reviewable = [row for row in status["requests"] if row["state"] in REVIEWABLE_STATES]
+    if reviewable:
+        try:
+            taken = retry_taken_by_children(batch_dir, run_id)
+        except (OSError, ValueError):
+            taken = None
+        candidates = []
+        for row in reviewable:
+            superseded = taken is not None and row["id"] in taken
+            if superseded:
+                row["superseded"] = True
+            if is_explicit_rate_limit(row):
+                row["retry_eligible"] = False
+                if taken is not None and not superseded:
+                    candidates.append(row)
+        if candidates:
+            try:
+                registered = _registry_by_task(batch_dir, run_id)
+            except (OSError, ValueError):
+                return {**status, "run_id": run_id}
+            tasks = {task["id"]: task for task in plan["requests"]}
+            for row in candidates:
+                row["retry_eligible"] = safe_rate_limit_retryable(batch, tasks[row["id"]], row, registered=registered)
+    return {**status, "run_id": run_id}

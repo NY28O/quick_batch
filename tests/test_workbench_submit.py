@@ -38,6 +38,108 @@ def wait_for(app, condition, timeout=5):
 
 @unittest.skipIf(QApplication is None, '请安装桌面依赖')
 class SubmitPageTests(unittest.TestCase):
+    def test_batch_management_confirms_before_recycling_and_refreshes_selection(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QMessageBox, QPushButton, QTableWidget
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            batch = root / "batches" / "20240229-123456-a1b2c3d4"
+            other = root / "batches" / "20240229-083456-a1b2c3d4"
+            recycled = root / "trash"
+            for path in (batch, other):
+                create_candidate_snapshot(None, [{"id": "one", "group_kind": "text"}],
+                                          {"name": "模板", "prompt": "prompt"}, path)
+            window = WorkbenchWindow(root, page_factories={"submit": build_submit}, smoke=True)
+            try:
+                panel = window.pages["submit"].submit
+                panel.refresh_batches()
+                wait_for(app, lambda: panel.load_ready and not window._jobs)
+                self.assertTrue(panel.manage_batch.isEnabled())
+                panel.manage_batch.click()
+                table = panel.batch_manager.findChild(QTableWidget)
+                self.assertEqual(table.rowCount(), 2)
+                table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+                table.item(1, 0).setCheckState(Qt.CheckState.Checked)
+                delete = next(btn for btn in panel.batch_manager.findChildren(QPushButton) if btn.text() == "删除选中")
+                with patch("workbench_submit.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+                    delete.click()
+                self.assertTrue(batch.is_dir())
+                self.assertTrue(other.is_dir())
+
+                def move(path):
+                    (recycled / path.name).parent.mkdir(exist_ok=True)
+                    path.rename(recycled / path.name)
+                    return True
+
+                with patch("workbench_submit.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+                        patch("workbench_submit.move_batch_to_trash", side_effect=move):
+                    delete.click()
+                    wait_for(app, lambda: not panel.busy and not panel.loading and not window._jobs)
+                self.assertFalse(batch.exists())
+                self.assertFalse(other.exists())
+                self.assertTrue((recycled / batch.name / "candidate.json").is_file())
+                self.assertIsNone(panel.batch.currentData())
+                self.assertFalse(panel.manage_batch.isEnabled())
+            finally:
+                window.close()
+
+    def test_batch_dropdown_has_delete_per_batch_without_switching_selection(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            window = WorkbenchWindow(root, page_factories={"submit": build_submit}, smoke=True)
+            try:
+                window.set_page("submit")
+                window.show()
+                panel = window.pages["submit"].submit
+                jobs = {"selected": []}
+                panel.batch.addItem("目前批次", (root / "first", jobs))
+                panel.batch.addItem("另一个批次", (root / "second", jobs))
+                panel.batch.showPopup()
+                self.assertTrue(panel.batch.rows_popup.isVisible())
+                deletes = panel.batch.rows_popup.findChildren(QPushButton)
+                self.assertEqual([button.text() for button in deletes], ["删除", "删除"])
+                with patch("workbench_submit.QMessageBox.question", return_value=0) as confirm:
+                    deletes[1].click()
+                self.assertEqual(panel.batch.currentText(), "目前批次")
+                self.assertIn("另一个批次", confirm.call_args.args[2])
+                panel.batch.showPopup()
+                rows = panel.batch.popup_rows
+                QTest.mouseClick(rows.viewport(), Qt.MouseButton.LeftButton,
+                                 pos=rows.visualItemRect(rows.item(1)).topLeft() + QPoint(20, 12))
+                self.assertEqual(panel.batch.currentText(), "另一个批次")
+            finally:
+                window.close()
+
+    def test_batch_management_does_not_crop_the_controls_at_minimum_window_width(self):
+        from PySide6.QtWidgets import QScrollArea
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            window = WorkbenchWindow(Path(folder), page_factories={"submit": build_submit}, smoke=True)
+            try:
+                window.set_page("submit")
+                window.resize(840, 600)
+                window.show()
+                c = window.pages["submit"].submit
+                panel = c.page.findChild(QScrollArea)
+                app.processEvents()
+                self.assertLessEqual(c.controls.geometry().right(), panel.viewport().width() - 1)
+            finally:
+                window.close()
+
     def test_shared_input_cell_identifies_both_images_and_searches_the_reference(self):
         from workbench_submit import REFERENCE, build_submit
         from workbench_ui import WorkbenchWindow
@@ -135,6 +237,204 @@ class SubmitPageTests(unittest.TestCase):
                 panel.mark_tasks(Qt.CheckState.Checked)
                 self.assertEqual(panel.selected_ids(), ['ref', 'gen'])
                 self.assertIn('隐藏', panel.selection_note.text())
+            finally:
+                window.close()
+
+    def test_clicking_task_and_review_names_toggles_existing_checks(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from workbench_submit import CHECK, STATUS, TASK, build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            window = WorkbenchWindow(root, page_factories={'submit': build_submit}, smoke=True)
+            try:
+                window.show()
+                window.set_page('submit')
+                c = window.pages['submit'].submit
+                c.batch.addItem('测试', (root, {'selected': [{'id': 'a'}, {'id': 'b'}]}))
+                c.show_row({'id': 'a', 'state': 'uncertain', 'reason': 'no_confirmed_response'})
+                c.set_review_rows([{'id': 'a', 'state': 'uncertain', 'manual_retryable': True}], source=(root, 'a'))
+                app.processEvents()
+
+                def click(table, row, col):
+                    cell = table.visualItemRect(table.item(row, col))
+                    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=cell.center())
+
+                click(c.tasks, 0, TASK)
+                self.assertEqual(c.selected_ids(), ['b'])
+                click(c.tasks, 0, STATUS)
+                self.assertEqual(c.selected_ids(), ['b'])
+                self.assertEqual(c.expanded_task, 'a')
+                click(c.tasks, c.rows['a'], CHECK)
+                self.assertEqual(c.selected_ids(), ['a', 'b'])
+                click(c.review_table, 0, 1)
+                self.assertEqual(c.checked_review_ids(), ['a'])
+                c.review_table.setCurrentCell(0, 1)
+                QTest.keyClick(c.review_table, Qt.Key.Key_Space)
+                self.assertEqual(c.checked_review_ids(), [])
+            finally:
+                window.close()
+
+    def test_historical_rows_are_checkable_but_excluded_from_new_send(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        from batch_image.capabilities import Catalog
+        from batch_image.submission import WorkbenchRun
+        from batch_image.workbench import create_run_snapshot
+        from workbench_submit import CHECK, STATUS, TASK, build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            batch = root / 'batches' / '20261208-153100-00112233'
+            candidate = create_candidate_snapshot(None, [
+                {'id': 'archaeology', 'group_kind': 'text'},
+                {'id': 'fresh', 'group_kind': 'text'},
+            ], {'name': '测试', 'prompt': '资料'}, batch)
+            run_id = create_run_snapshot(batch, ['archaeology'], 'fixture', 'default', {})['run_id']
+            run = WorkbenchRun(batch, run_id)
+            run.init({'batch_dir': str(run.folder), 'requests': [{'id': 'archaeology'}]})
+            window = WorkbenchWindow(root, page_factories={'submit': build_submit}, smoke=True)
+            try:
+                window.set_page('submit')
+                window.show()
+                c = window.pages['submit'].submit
+                c.batch.addItem('测试', (batch, candidate))
+                c.gateway = Gateway('http://127.0.0.1:1/v1', 'test')
+                c.catalog = Catalog({'fixture': {}})
+                c.model.addItem('fixture')
+                app.processEvents()
+                row = c.rows['archaeology']
+                marker = c.tasks.item(row, CHECK)
+                self.assertEqual(c.tasks.item(row, STATUS).text(), '已有运行')
+                self.assertEqual(marker.checkState(), Qt.CheckState.Unchecked)
+
+                def click_task(task, column):
+                    cell = c.tasks.visualItemRect(c.tasks.item(c.rows[task], column))
+                    QTest.mouseClick(c.tasks.viewport(), Qt.MouseButton.LeftButton, pos=cell.center())
+
+                click_task('archaeology', CHECK)
+                self.assertEqual(marker.checkState(), Qt.CheckState.Checked)
+                self.assertIn('已勾选 2 项', c.selection_note.text())
+                self.assertIn('历史 1 项', c.selection_note.text())
+                self.assertEqual(c.selected_ids(), ['fresh'])
+                click_task('archaeology', TASK)
+                self.assertEqual(marker.checkState(), Qt.CheckState.Unchecked)
+
+                c.search.setText('archaeology')
+                header = c.tasks.horizontalHeader()
+                at = QPoint(header.sectionViewportPosition(CHECK) + header.sectionSize(CHECK) // 2,
+                            header.height() // 2)
+                QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=at)
+                self.assertEqual(marker.checkState(), Qt.CheckState.Checked)
+                c.select_batch()
+                self.assertEqual(c.tasks.item(c.rows['archaeology'], CHECK).checkState(), Qt.CheckState.Checked)
+                self.assertEqual(c.selected_ids(), ['fresh'])
+                with patch.object(c, 'confirm_send', return_value=False) as confirm:
+                    c.send.click()
+                    self.assertEqual(confirm.call_args.args[0]['selected_ids'], ['fresh'])
+                c.search.clear()
+                click_task('fresh', CHECK)
+                self.assertFalse(c.send.isEnabled())
+                self.assertEqual(c.selected_ids(), [])
+            finally:
+                window.close()
+
+    def test_pause_button_is_available_next_to_send_while_the_history_popup_is_locked(self):
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            window = WorkbenchWindow(Path(folder), page_factories={'submit': build_submit}, smoke=True)
+            try:
+                window.show()
+                window.set_page('submit')
+                c = window.pages['submit'].submit
+                stop = threading.Event()
+                c.busy, c.stop = True, stop
+                c.update_buttons()
+                self.assertFalse(c.history_button.isEnabled())
+                footer_pause, = [b for b in c.send.parentWidget().findChildren(type(c.send))
+                                 if b.text() == '暂停' and b.isVisible() and b.isEnabled()]
+                footer_pause.click()
+                self.assertTrue(stop.is_set())
+                self.assertFalse(footer_pause.isEnabled())
+            finally:
+                window.close()
+
+    def test_live_uncertain_classification_preserves_checks_and_requeues_only_safe_items(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            window = WorkbenchWindow(root, page_factories={'submit': build_submit}, smoke=True)
+            try:
+                window.set_page('submit')
+                window.show()
+                c = window.pages['submit'].submit
+                c.batch.addItem('测试', (root, {'selected': [{'id': 'a'}, {'id': 'b'}]}))
+                c.busy, c.stop = True, threading.Event()
+                c.retry_inbox._open('run')
+                for item in [{'id': 'a', 'state': 'uncertain', 'reason': 'rate_limited',
+                              'http_status': 429, 'rate_limit_explicit': True, 'retry_eligible': True},
+                             {'id': 'b', 'state': 'uncertain', 'reason': 'no_confirmed_response'}]:
+                    c.events.put({'run_id': 'run', 'type': 'completed', 'state': item})
+                c.drain_events()
+                self.assertEqual(c.review_table.rowCount(), 2)
+                for row in range(c.review_table.rowCount()):
+                    cell = c.review_table.visualItemRect(c.review_table.item(row, 1))
+                    QTest.mouseClick(c.review_table.viewport(), Qt.MouseButton.LeftButton, pos=cell.center())
+                self.assertCountEqual(c.checked_review_ids(), ['a', 'b'])
+                c.requeue_selected.click()
+                self.assertEqual(c.retry_inbox._read()[2], [('a',)])
+                c.events.put({'run_id': 'run', 'type': 'retry_queued',
+                              'state': {'id': 'a', 'state': 'retry_pending'}})
+                c.drain_events()
+                self.assertEqual(c.task_states['a'], 'retry_pending')
+                self.assertEqual(c.checked_review_ids(), ['b'])
+            finally:
+                window.close()
+
+    def test_codex_refresh_selects_configured_model_without_guessing_if_missing(self):
+        from types import SimpleNamespace
+        from batch_image.capabilities import Catalog
+        from workbench_submit import build_submit
+        from workbench_ui import WorkbenchWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            window = WorkbenchWindow(Path(folder), page_factories={'submit': build_submit}, smoke=True)
+            try:
+                c = window.pages['submit'].submit
+                c.model.addItems(['gpt-image-other', 'gpt-image-current'])
+                c.model.setCurrentIndex(0)
+                result = Catalog({'gpt-image-other': {}, 'gpt-image-current': {}}, source='codex_plus_plus')
+                selected = SimpleNamespace(**{**vars(result),
+                                           'image_selection': ('official', 'OpenAI Official', 'gpt-image-current')})
+                with patch('workbench_submit.load_codex_gateway_config',
+                                                      return_value=('http://127.0.0.1:52321/gw/codex/v1', 'test')), \
+                        patch.object(Gateway, 'discover', return_value=selected):
+                    c.endpoint.clear()
+                    c.discover()
+                    wait_for(app, lambda: not c.busy)
+                    self.assertEqual(c.settings()[0], 'gpt-image-current')
+                    self.assertIn('OpenAI Official', c.model.currentText())
+                with patch('workbench_submit.load_codex_gateway_config',
+                           return_value=('http://127.0.0.1:52321/gw/codex/v1', 'test')), \
+                        patch.object(Gateway, 'discover', return_value=Catalog(
+                            {'gpt-image-other': {}}, source='codex_plus_plus')):
+                    c.discover()
+                    wait_for(app, lambda: not c.busy)
+                    self.assertEqual(c.model.currentIndex(), -1)
             finally:
                 window.close()
 
@@ -273,7 +573,7 @@ class SubmitPageTests(unittest.TestCase):
             finally:
                 window.close()
 
-    def test_first_send_immediately_renames_and_sorts_batch_while_retaining_selection(self):
+    def test_first_send_keeps_creation_title_order_and_selection(self):
         from workbench_submit import build_submit
         from workbench_ui import WorkbenchWindow
 
@@ -281,10 +581,13 @@ class SubmitPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             first, second = root / 'batches' / 'a', root / 'batches' / 'b'
-            for batch, stamp in ((first, 10), (second, 20)):
-                create_candidate_snapshot(None, [{'id': 'gen', 'path': None, 'group_kind': 'text'}],
-                                          {'name': '温暖家居', 'prompt': '模拟纯文生图'}, batch)
-                os.utime(batch, (stamp, stamp))
+            for batch, stamp in ((first, '2026-04-03 14:05:09'), (second, '2026-04-03 14:05:19')):
+                candidate = create_candidate_snapshot(
+                    None, [{'id': 'gen', 'path': None, 'group_kind': 'text'}],
+                    {'name': '温暖家居', 'prompt': '模拟纯文生图'}, batch,
+                )
+                candidate['created_local'] = stamp
+                (batch / 'candidate.json').write_text(json.dumps(candidate), encoding='utf-8')
             window = WorkbenchWindow(root, page_factories={'submit': build_submit}, smoke=True)
             try:
                 panel = window.pages['submit'].submit
@@ -293,7 +596,7 @@ class SubmitPageTests(unittest.TestCase):
                 self.assertEqual(panel.batch.currentData()[0], second)
                 panel.batch.setCurrentIndex(1)
                 self.assertEqual(panel.batch.currentData()[0], first)
-                self.assertEqual(panel.batch.currentText(), '温暖家居 · 未正式发送')
+                self.assertEqual(panel.batch.currentText(), '温暖家居 · 2026-04-03 14:05:09')
                 (first / 'first-send.json').write_text(
                     json.dumps({'at': 100, 'local_date': '1970-01-01'}), encoding='utf-8')
                 run_id = 'a' * 32
@@ -303,8 +606,8 @@ class SubmitPageTests(unittest.TestCase):
                         patch('workbench_submit.run_status', return_value=status):
                     panel.run_finished(status)
                 self.assertEqual(panel.batch.currentData()[0], first)
-                self.assertEqual(panel.batch.currentIndex(), 0)
-                self.assertEqual(panel.batch.currentText(), '温暖家居 · 1970-01-01')
+                self.assertEqual(panel.batch.currentIndex(), 1)
+                self.assertEqual(panel.batch.currentText(), '温暖家居 · 2026-04-03 14:05:09')
                 self.assertEqual(panel.run.currentData(), run_id)
             finally:
                 window.close()

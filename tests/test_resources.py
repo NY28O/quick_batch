@@ -25,9 +25,9 @@ class ResourceFixture(unittest.TestCase):
         Image.new("RGBA", (8, 8), "red").save(self.image)
         self.batch, self.run = self.freeze("one", self.library)
 
-    def freeze(self, name, library):
+    def freeze(self, name, library, original="a.png"):
         batch = self.workspace / "batches" / name
-        create_candidate_snapshot(library, [{"id": "a", "path": "a.png"}], {"prompt": "test"}, batch)
+        create_candidate_snapshot(library, [{"id": "a", "path": original}], {"prompt": "test"}, batch)
         run = create_run_snapshot(batch, ["a"], "image", "auto", {})
         return batch, run["run_id"]
 
@@ -176,6 +176,41 @@ class ResourceTest(ResourceFixture):
         self.assertEqual(result["copied_images"], 1)
         self.assertEqual(Path(result["files"][0]["path"]).read_bytes(), restore.read_bytes())
         self.assertEqual(cleanup_resources(self.workspace, [restore_id])["deleted"], [])
+
+    def test_save_restore_uses_original_name_and_skips_occupied_numbers(self):
+        original = self.library / "xx_xx # %.jpg"
+        Image.new("RGB", (8, 8), "red").save(original)
+        batch, run = self.freeze("complete-name", self.library, original.name)
+        restore, restore_id = self.artifact("restore", batch=batch, run=run)
+        target = self.root / "save"
+        first_report = copy_artifacts(self.workspace, [restore_id], target, thumbnails=True)
+        first, thumbnail, gallery = first_report["files"]
+        self.assertEqual(first["export_name"], "xx_xx # %.png")
+        self.assertEqual(thumbnail["export_name"], first["export_name"])
+        html = Path(gallery["path"]).read_text(encoding="utf-8")
+        self.assertIn('href="xx_xx%20%23%20%25.png"', html)
+        self.assertIn('src="thumbnails/xx_xx%20%23%20%25.png"', html)
+        occupied = target / "XX_XX # %__02.PNG"
+        occupied.write_bytes(b"keep")
+
+        [second] = copy_artifacts(self.workspace, [restore_id], target)["files"]
+
+        self.assertEqual(second["export_name"], "xx_xx # %__03.png")
+        self.assertEqual(occupied.read_bytes(), b"keep")
+        self.assertEqual(Path(first["path"]).read_bytes(), restore.read_bytes())
+        self.assertEqual(Path(second["path"]).read_bytes(), restore.read_bytes())
+
+    def test_save_multiple_restores_with_same_original_name_and_keeps_raw_naming(self):
+        _, raw_id = self.artifact("raw")
+        _, first_id = self.artifact("restore")
+        other_batch, other_run = self.freeze("second", self.library)
+        _, second_id = self.artifact("restore", batch=other_batch, run=other_run)
+        target = self.root / "save"
+
+        report = copy_artifacts(self.workspace, [first_id, second_id, raw_id], target)
+
+        self.assertCountEqual([item["export_name"] for item in report["files"]],
+                              ["a.png", "a__02.png", "a__001.png"])
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:

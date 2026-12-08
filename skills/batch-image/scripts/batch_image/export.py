@@ -6,6 +6,7 @@ from html import escape
 from pathlib import Path
 import re
 import stat
+from urllib.parse import quote
 
 from .manifest import RESERVED, TASK_ID
 from .runner import Batch, write_json
@@ -152,8 +153,9 @@ def gallery(report, *, manifest_link=True):
     for item in report["files"]:
         name = escape(item["file"])
         label = escape(item["id"]) + (" · 待核查" if item["state"] != "done" else "")
-        thumbnail = escape(item.get("thumbnail", item["file"]))
-        cards.append(f'<figure><a href="{name}"><img src="{thumbnail}" alt="{label}" loading="lazy"></a>'
+        href = quote(item["file"], safe="")
+        thumbnail = quote(item.get("thumbnail", item["file"]))
+        cards.append(f'<figure><a href="{href}"><img src="{thumbnail}" alt="{label}" loading="lazy"></a>'
                      f'<figcaption>{label}<small>{name}</small></figcaption></figure>')
     return ("""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
