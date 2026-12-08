@@ -55,11 +55,13 @@ jobs:
             skills/batch-image/scripts/export_ui.pyw
       - name: 离线验证 EXE 的五个页面及构建版本
         run: ./scripts/smoke-export-ui.ps1 -ExePath ./dist/BatchImageExport.exe
-      - name: 生成校验文件
+      - name: 生成校验文件和更新清单
         run: |
-          $exe = Get-Item -LiteralPath 'dist/BatchImageExport.exe'
-          $sha = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText((Join-Path $exe.DirectoryName "SHA256SUMS.txt"), "$sha  $($exe.Name)" + [char]10)
+          $env:LC_ALL = 'C'
+          $notes = Join-Path $env:RUNNER_TEMP 'quick-batch-release-notes.txt'
+          git -c i18n.logOutputEncoding=UTF-8 show -s --format=%B --output="$notes" HEAD
+          if ($LASTEXITCODE -ne 0) { throw '无法读取发布说明。' }
+          python -B scripts/build-update-assets.py dist "$notes"
       - name: 保存构建产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -67,6 +69,7 @@ jobs:
           path: |
             dist/BatchImageExport.exe
             dist/SHA256SUMS.txt
+            dist/latest.json
           if-no-files-found: error
           retention-days: 7
 
@@ -76,6 +79,9 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: publish-full-desktop-release
+      queue: max
     permissions:
       contents: write
     steps:
@@ -89,5 +95,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check --strict SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" BatchImageExport.exe SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          jq -e --arg tag "$GITHUB_REF_NAME" --arg sha "$(cut -d ' ' -f 1 SHA256SUMS.txt)" \
+            '.tag == $tag and .sha256 == $sha and .schema == 1 and
+             .channel == "quick-batch-windows-x64" and .assets == ["BatchImageExport.exe", "SHA256SUMS.txt"]' latest.json
+          jq -r '.notes' latest.json > release-notes.md
+          published_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          highest_tag=$(printf '%s\n' "$published_tags" "$GITHUB_REF_NAME" \
+            | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1)
+          latest=false
+          if [[ "$highest_tag" == "$GITHUB_REF_NAME" ]]; then latest=true; fi
+          gh release create "$GITHUB_REF_NAME" BatchImageExport.exe SHA256SUMS.txt latest.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$latest" --notes-file release-notes.md

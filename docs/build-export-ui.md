@@ -23,7 +23,7 @@
 
 ## 手动更新
 
-1. 在「设置与更新」点「获取更新」。发现新版后点「打开 GitHub 发布页」，下载同一正式 Release 的 `BatchImageExport.exe` 和 `SHA256SUMS.txt`。旧版无此页面时，从 `NY28O/quick_batch` 的 Releases 取得附件。
+1. 在「设置与更新」点「获取更新」。从 `v0.8.3` 起，工作台直接读取 GitHub Release 的 `latest.json`，不需要 GitHub Token。检查失败时保留上次确认的版本和时间（如有），可继续点「打开 GitHub 发布页」。下载同一正式 Release 的 `BatchImageExport.exe` 和 `SHA256SUMS.txt`；旧版入口不可用时，直接从 `NY28O/quick_batch` 的 Releases 取得附件。
 2. 执行 `Get-FileHash -LiteralPath .\BatchImageExport.exe -Algorithm SHA256`，核对所得哈希是否与该 Release 的 `SHA256SUMS.txt` 一致。不一致时勿使用。
 3. 等待后台任务结束，先冻结需要保留的草稿，再关闭工作台。保留旧 EXE 作为备份，将核验后的新版放到原程序位置，继续使用原工作区。若启动失败，关闭新版后恢复旧 EXE。
 
@@ -49,7 +49,9 @@
    git push origin v0.7.1
    ```
 
-推送 `main` 只更新源码。推送满足版本检查的标签后，GitHub Actions 会运行回归测试、构建 EXE 并验证五个页面、构建版本和正常退出。流程成功后，检查对应 Release 是否包含 `BatchImageExport.exe` 和 `SHA256SUMS.txt`，并核对下载文件的 SHA-256。
+推送 `main` 只更新源码。推送满足版本检查的标签后，GitHub Actions 会运行回归测试、构建 EXE 并验证五个页面、构建版本和正常退出。构建验证通过后，流程用该 EXE 的 SHA-256 生成 `SHA256SUMS.txt` 和 `latest.json`，并把当前提交说明同时写入清单和 Release 正文。
+
+正式发布后，检查 `BatchImageExport.exe`、`SHA256SUMS.txt` 和 `latest.json` 均可下载，核对下载文件的 SHA-256。发布作业依次执行，只有最高的完整版正式版本能更新 `releases/latest/download/latest.json` 的指向。若将来发布轻量版或预发行版，请勿把它设为 Latest。
 
 ## 构建 Windows 试用包
 

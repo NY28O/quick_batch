@@ -61,17 +61,20 @@ class WorkbenchWindowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             window = WorkbenchWindow(Path(directory), page_factories=page_factories())
             try:
-                update = ReleaseInfo("v9.1.0", "2026-12-07T00:00:00Z", "<b>notes</b>")
+                update = ReleaseInfo("v9.1.0", "<b>notes</b>", "a" * 64)
                 with patch("workbench_settings.check_update", return_value=update) as check, \
                         patch("workbench_settings.QDesktopServices.openUrl", return_value=True) as open_page:
                     window.navigation_buttons["settings"].click()
                     self.app.processEvents()
                     check.assert_not_called()
                     panel = window.pages["settings"].settings
-                    self.assertFalse(panel.open_release.isEnabled())
+                    self.assertTrue(panel.open_release.isEnabled())
+                    panel.open_release.click()
+                    self.assertEqual(open_page.call_args.args[0].toString(), "https://github.com/NY28O/quick_batch/releases")
+                    open_page.reset_mock()
                     panel.check.click()
                     deadline = monotonic() + 3
-                    while not panel.open_release.isEnabled() and monotonic() < deadline:
+                    while not panel.check.isEnabled() and monotonic() < deadline:
                         self.app.processEvents()
                         sleep(.01)
                     self.assertEqual(panel.latest.text(), "v9.1.0")
@@ -79,6 +82,53 @@ class WorkbenchWindowTest(unittest.TestCase):
                     open_page.assert_not_called()
                     panel.open_release.click()
                     self.assertEqual(open_page.call_args.args[0].toString(), update.page_url)
+            finally:
+                window.close()
+                window.pool.waitForDone(3000)
+
+    def test_settings_keeps_last_confirmed_release_after_restart_and_offline_check(self):
+        from time import monotonic, sleep
+        from workbench_app import page_factories
+        from workbench_ui import WorkbenchWindow
+        from batch_image.workbench_update import ReleaseInfo
+
+        def finish_check(panel):
+            panel.check.click()
+            deadline = monotonic() + 3
+            while not panel.check.isEnabled() and monotonic() < deadline:
+                self.app.processEvents()
+                sleep(.01)
+            self.assertTrue(panel.check.isEnabled())
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            update = ReleaseInfo("v9.1.0", "cached notes", "b" * 64)
+            window = WorkbenchWindow(workspace, page_factories=page_factories())
+            try:
+                panel = window.pages["settings"].settings
+                with patch("workbench_settings.check_update", return_value=update):
+                    finish_check(panel)
+                checked_at = panel.checked_at.text()
+                self.assertRegex(checked_at, r"\d{4}-\d\d-\d\d")
+            finally:
+                window.close()
+                window.pool.waitForDone(3000)
+
+            window = WorkbenchWindow(workspace, page_factories=page_factories())
+            try:
+                panel = window.pages["settings"].settings
+                self.assertIn("上次", panel.status.text())
+                self.assertEqual(panel.latest.text(), "v9.1.0")
+                with patch("workbench_settings.check_update", side_effect=ValueError("网络不可用")):
+                    finish_check(panel)
+                self.assertIn("本次未确认", panel.status.text())
+                self.assertEqual(panel.latest.text(), "v9.1.0")
+                self.assertEqual(panel.checked_at.text(), checked_at)
+                self.assertEqual(panel.notes.toPlainText(), "cached notes")
+                self.assertTrue(panel.open_release.isEnabled())
+                with patch("workbench_settings.QDesktopServices.openUrl", return_value=True) as open_page:
+                    panel.open_release.click()
+                    self.assertEqual(open_page.call_args.args[0].toString(), "https://github.com/NY28O/quick_batch/releases")
             finally:
                 window.close()
                 window.pool.waitForDone(3000)
